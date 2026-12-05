@@ -413,6 +413,132 @@ class ReviewRegressions(unittest.TestCase):
                          {**interrupted, **live.batch.timeout_diagnostic(2)})
         self.assertEqual((self.turn / 'result.txt').read_text(), 'partial output')
 
+    def test_queued_timeout_recovers_interruption_after_confirmation_failure(self):
+        live.update(self.directory, timeout_seconds=2, submitted_at=time.time() - 5)
+        queued = {'request_id': 'm', 'status': 'queued', 'native_status': 'idle'}
+        interrupted = {'request_id': 'm', 'status': 'interrupted', 'native_status': 'idle',
+                       'error': {'name': 'MessageAbortedError'}, 'text': 'partial output'}
+        api = mock.Mock()
+        api.snapshot.side_effect = [queued, OSError('confirmation unavailable')]
+        api.abort.return_value = True
+
+        live.enforce_timeout(self.directory, api, 's')
+        self.assertIsNone(live.read(self.directory).get('request_cancellation'))
+
+        reattached = mock.Mock()
+        reattached.snapshot.return_value = interrupted
+        with mock.patch.object(live, 'client', return_value=reattached):
+            self.assertEqual(live.status(self.directory).get('reason'), 'timeout')
+
+        expected = {**interrupted, **live.batch.timeout_diagnostic(2)}
+        meta = live.read(self.directory)
+        self.assertEqual(meta['request_cancellation'], {'request_id': 'm', 'timeout_seconds': 2})
+        self.assertIsNone(meta.get('pending_timeout_cancellation'))
+        self.assertEqual(meta['current_result'], expected)
+        self.assertEqual(json.loads((self.turn / 'status.json').read_text()), expected)
+        self.assertEqual((self.turn / 'result.txt').read_text(), interrupted['text'])
+
+    def test_queued_timeout_amends_interruption_retained_during_failed_confirmation(self):
+        live.update(self.directory, timeout_seconds=2, submitted_at=time.time() - 5)
+        queued = {'request_id': 'm', 'status': 'queued', 'native_status': 'idle'}
+        interrupted = {'request_id': 'm', 'status': 'interrupted', 'text': 'partial output'}
+        api = mock.Mock()
+        api.snapshot.side_effect = [queued, OSError('confirmation unavailable')]
+
+        def abort(session):
+            live.remember(self.directory, interrupted)
+            return True
+
+        api.abort.side_effect = abort
+        live.enforce_timeout(self.directory, api, 's')
+
+        expected = {**interrupted, **live.batch.timeout_diagnostic(2)}
+        self.assertEqual(live.read(self.directory)['current_result'], expected)
+        self.assertEqual(json.loads((self.turn / 'status.json').read_text()), expected)
+        self.assertEqual((self.turn / 'result.txt').read_text(), interrupted['text'])
+
+    def test_queued_timeout_retries_after_confirmation_failure(self):
+        live.update(self.directory, timeout_seconds=2, submitted_at=time.time() - 5)
+        queued = {'request_id': 'm', 'status': 'queued', 'native_status': 'idle'}
+        running = {'request_id': 'm', 'status': 'running', 'native_status': 'busy'}
+        api = mock.Mock()
+        api.snapshot.side_effect = [queued, ValueError('confirmation unavailable'), queued, queued, running]
+        api.abort.return_value = True
+
+        live.enforce_timeout(self.directory, api, 's')
+        live.remember(self.directory, {'request_id': 'other', 'status': 'interrupted'})
+        live.enforce_timeout(self.directory, api, 's')
+
+        self.assertEqual(api.abort.call_count, 2)
+        meta = live.read(self.directory)
+        self.assertIsNone(meta.get('request_cancellation'))
+        self.assertEqual(meta['pending_timeout_cancellation'], {'request_id': 'm', 'timeout_seconds': 2})
+
+        live.enforce_timeout(self.directory, api, 's')
+
+        self.assertEqual(api.abort.call_count, 3)
+        meta = live.read(self.directory)
+        self.assertEqual(meta['request_cancellation'], {'request_id': 'm', 'timeout_seconds': 2})
+        self.assertIsNone(meta.get('pending_timeout_cancellation'))
+
+    def test_queued_timeout_discards_acknowledgement_without_qualified_interruption(self):
+        queued = {'request_id': 'm', 'status': 'queued', 'native_status': 'idle'}
+        for status, pending_dispatch in (('complete', None), ('failed', None), ('interrupted', self.turn.name)):
+            with self.subTest(status=status, pending_dispatch=pending_dispatch):
+                live.update(self.directory, timeout_seconds=2, submitted_at=time.time() - 5,
+                            current_result=None, pending_dispatch=pending_dispatch)
+                api = mock.Mock()
+                api.snapshot.side_effect = [queued, OSError('confirmation unavailable')]
+                api.abort.return_value = True
+                live.enforce_timeout(self.directory, api, 's')
+
+                result = {'request_id': 'm', 'status': status}
+                live.remember(self.directory, result)
+
+                meta = live.read(self.directory)
+                self.assertIsNone(meta.get('pending_timeout_cancellation'))
+                self.assertIsNone(meta.get('request_cancellation'))
+                self.assertEqual(meta['current_result'], result)
+
+    def test_explicit_abort_disqualifies_unresolved_queued_timeout(self):
+        queued = {'request_id': 'm', 'status': 'queued', 'native_status': 'idle'}
+        interrupted = {'request_id': 'm', 'status': 'interrupted', 'native_status': 'idle'}
+
+        def stopped(*args):
+            live.update(self.directory, server_lifecycle='stopped')
+            return True
+
+        for action in ('cancel', 'shutdown'):
+            with self.subTest(action=action):
+                live.update(self.directory, timeout_seconds=2, submitted_at=time.time() - 5,
+                            current_result=None, request_cancellation=None, stop_requested=False,
+                            server_lifecycle='running')
+                api = mock.Mock()
+                api.snapshot.side_effect = [queued, OSError('confirmation unavailable')]
+                api.abort.return_value = True
+                live.enforce_timeout(self.directory, api, 's')
+                self.assertIsNotNone(live.read(self.directory).get('pending_timeout_cancellation'))
+
+                def abort(session):
+                    live.remember(self.directory, interrupted)
+                    self.assertEqual(live.read(self.directory)['current_result'], interrupted)
+                    return True
+
+                api.abort.side_effect = abort
+                api.snapshot.side_effect = None
+                api.snapshot.return_value = interrupted
+                api.request.return_value = {}
+                with (mock.patch.object(worker, 'STATE', self.root),
+                      mock.patch.object(live, 'client', return_value=api),
+                      mock.patch.object(live, 'signal_owned', side_effect=stopped),
+                      contextlib.redirect_stdout(io.StringIO())):
+                    self.assertEqual(live.main([action, self.directory.name]), 0)
+
+                meta = live.read(self.directory)
+                self.assertEqual(meta['request_cancellation'], {'request_id': 'm', 'timeout_seconds': None})
+                self.assertIsNone(meta.get('pending_timeout_cancellation'))
+                self.assertEqual(json.loads((self.turn / 'status.json').read_text()), interrupted)
+
     def test_timeout_after_queued_abort_preserves_manual_cancellation(self):
         live.update(self.directory, timeout_seconds=2, submitted_at=time.time() - 5,
                     request_cancellation={'request_id': 'm', 'timeout_seconds': None})

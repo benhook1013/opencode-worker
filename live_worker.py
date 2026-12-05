@@ -107,30 +107,71 @@ def owner_alive(meta):
     return bool(pid and ticks and process_identity(pid) == ticks)
 
 
+def definitive_result(result):
+    return result.get('status') in TERMINAL and not (
+        result.get('status') == 'incomplete' and result.get('incomplete_reason') in PROVISIONAL_IDLE_REASONS)
+
+
+def reconcile_pending_timeout(meta, result):
+    pending = meta.get('pending_timeout_cancellation')
+    if not pending or pending['request_id'] != result.get('request_id') or not definitive_result(result):
+        return
+    meta['pending_timeout_cancellation'] = None
+    previous = meta.get('request_cancellation') or {}
+    if (result['status'] == 'interrupted' and not meta.get('pending_dispatch')
+            and previous.get('request_id') != pending['request_id']):
+        meta['request_cancellation'] = pending
+
+
 def cancel_request(directory, api, session, meta, timeout_seconds=None, *, require_interruption=False):
     # Caller holds control.lock, which orders cancellation against send and shutdown.
     request_id = meta.get('current_request_id')
+    if timeout_seconds is None and meta.get('pending_timeout_cancellation'):
+        # A later interruption could come from this explicit abort.
+        with locked(directory / 'metadata.lock'):
+            latest = read(directory)
+            pending = latest.get('pending_timeout_cancellation') or {}
+            if request_id and pending.get('request_id') == request_id == latest.get('current_request_id'):
+                latest['pending_timeout_cancellation'] = None
+                atomic(directory / 'metadata.json', latest)
     if api.abort(session) is not True or not request_id:
         return
     interrupted = None
+    provisional = False
     if timeout_seconds is None or require_interruption:
         # An acknowledged abort can leave a queued request untouched.
         try:
             observed = api.snapshot(session, request_id)
         except (OSError, ValueError):
-            return
-        if observed.get('request_id') != request_id or observed.get('status') != 'interrupted':
-            return
-        interrupted = observed
+            if timeout_seconds is None:
+                return
+            provisional = True
+        else:
+            if observed.get('request_id') != request_id:
+                return
+            if observed.get('status') != 'interrupted':
+                if (timeout_seconds is not None and meta.get('pending_timeout_cancellation')
+                        and definitive_result(observed)):
+                    remember(directory, observed)
+                return
+            interrupted = observed
     with locked(directory / 'metadata.lock'):
         latest = read(directory)
         if latest.get('current_request_id') != request_id:
             return
         previous = latest.get('request_cancellation') or {}
         if previous.get('request_id') != request_id:
-            latest['request_cancellation'] = {'request_id': request_id, 'timeout_seconds': timeout_seconds}
+            cancellation = {'request_id': request_id, 'timeout_seconds': timeout_seconds}
             # An observer can retain the interruption while abort is in flight.
             retained = latest.get('current_result') or {}
+            if provisional:
+                if latest.get('pending_dispatch'):
+                    return
+                latest['pending_timeout_cancellation'] = cancellation
+                reconcile_pending_timeout(latest, retained)
+            else:
+                latest['request_cancellation'] = cancellation
+                latest['pending_timeout_cancellation'] = None
             amended = with_timeout_diagnostic(retained, latest)
             if amended != retained:
                 atomic(directory / latest['latest_turn'] / 'status.json', amended)
@@ -149,13 +190,13 @@ def enforce_timeout(directory, api, session, stopping=None):
             return
         retained = meta.get('current_result') or {}
         # A provisional idle result can be superseded by resumed native work.
-        if retained.get('status') in TERMINAL and not (
-                retained.get('status') == 'incomplete'
-                and retained.get('incomplete_reason') in PROVISIONAL_IDLE_REASONS):
+        if definitive_result(retained):
             return
         try:
             current = api.snapshot(session, request_id)
         except (OSError, ValueError):
+            current = {}
+        if current.get('request_id') != request_id:
             # Still enforce the deadline, but do not attribute an interruption
             # when native observation could not rule out earlier termination.
             api.abort(session)
@@ -254,6 +295,7 @@ def remember(directory, result):
             return
         if result.get('execution_observed'):
             confirm_dispatch(directory, meta, result['request_id'], 'native_execution')
+        reconcile_pending_timeout(meta, result)
         result = with_timeout_diagnostic(result, meta)
         turn = directory / meta['latest_turn']
         atomic(turn / 'status.json', result)
@@ -632,7 +674,7 @@ def _send(directory, task, submission_id=None):
                 'submission_id': submission_id, 'task_sha256': fingerprint, 'stage_status': 'staged', 'dispatch_status': 'pending'})
             update(directory, current_request_id=message, latest_turn=turn.name, submitted_at=time.time(),
                    current_result=None, request_cancellation=None, session_error=None,
-                   pending_submission=None, pending_dispatch=turn.name, status='queued')
+                   pending_timeout_cancellation=None, pending_submission=None, pending_dispatch=turn.name, status='queued')
             try:
                 api.dispatch(meta['session_id'], message, payload)
             except OSError:
