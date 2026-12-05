@@ -85,9 +85,12 @@ class LiveLatchShutdownTests(unittest.TestCase):
         result = {'request_id': 'm', 'status': 'interrupted', 'native_status': 'idle',
                   'text': 'final output', 'execution_observed': True}
         api = mock.Mock()
-        api.request.return_value = {}
-        api.snapshot.return_value = result
+        api.abort.return_value = False
+        api.request.return_value = {'s': {'type': 'idle'}}
+        api.cancellation_snapshot.return_value = result
         def signal(meta, kind, signum):
+            self.assertEqual(api.mock_calls, [mock.call.abort('s'), mock.call.request('GET', '/session/status'),
+                                              mock.call.cancellation_snapshot('s', 'm')])
             self.assertEqual(live.read(self.directory)['current_result'], result)
             self.assertEqual((self.turn / 'result.txt').read_text(), 'final output')
             live.update(self.directory, server_lifecycle='stopped')
@@ -96,18 +99,40 @@ class LiveLatchShutdownTests(unittest.TestCase):
                 mock.patch.object(live, 'signal_owned', side_effect=signal) as stopped, \
                 contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(live.main(['shutdown', self.directory.name]), 0)
-        api.snapshot.assert_called_once_with('s', 'm')
-        self.assertEqual(stopped.call_count, 1)
+        stopped.assert_called_once()
 
-    def test_shutdown_snapshot_failure_does_not_signal_processes(self):
+    def test_shutdown_does_not_signal_without_idle_confirmation(self):
         api = mock.Mock()
-        api.request.return_value = {}
-        api.snapshot.side_effect = OSError('lost terminal observation')
+        api.abort.return_value = False
+        api.request.side_effect = OSError('lost native cleanup confirmation')
         with mock.patch.object(live, 'client', return_value=api), \
                 mock.patch.object(live, 'signal_owned') as stopped:
-            with self.assertRaises(OSError):
+            with self.assertRaisesRegex(OSError, 'lost native cleanup confirmation'):
                 live.main(['shutdown', self.directory.name])
+        self.assertEqual(api.mock_calls, [mock.call.abort('s'), mock.call.request('GET', '/session/status')])
         stopped.assert_not_called()
+        self.assertEqual(live.read(self.directory)['server_lifecycle'], 'running')
+
+    def test_shutdown_signals_after_idle_confirmation_despite_snapshot_failure(self):
+        api = mock.Mock()
+        api.abort.return_value = False
+        api.request.return_value = {'s': {'type': 'idle'}}
+        api.cancellation_snapshot.side_effect = OSError('lost terminal observation')
+
+        def signal(meta, kind, signum):
+            self.assertEqual(api.mock_calls, [mock.call.abort('s'), mock.call.request('GET', '/session/status'),
+                                              mock.call.cancellation_snapshot('s', 'm')])
+            live.update(self.directory, server_lifecycle='stopped')
+            return True
+
+        with (mock.patch.object(live, 'client', return_value=api),
+              mock.patch.object(live, 'signal_owned', side_effect=signal) as stopped,
+              contextlib.redirect_stdout(io.StringIO()) as output,
+              contextlib.redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(live.main(['shutdown', self.directory.name]), 0)
+        stopped.assert_called_once()
+        self.assertEqual(json.loads(output.getvalue())['status'], 'stopped')
+        self.assertIn('after native cleanup was confirmed: lost terminal observation', errors.getvalue())
 
 
 if __name__ == '__main__':

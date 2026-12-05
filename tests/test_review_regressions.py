@@ -938,9 +938,26 @@ class ReviewRegressions(unittest.TestCase):
                     api = transport.NativeClient(f'http://127.0.0.1:{server.server_port}', 'fixture', '/tmp')
                     if mode == 'confirmed_idle':
                         api.note_dispatch('s', 'm', time.time() - transport.DISPATCH_GRACE_SECONDS - 1)
-                    started = time.monotonic()
-                    live.enforce_timeout(self.directory, api, 's')
-                    self.assertLess(time.monotonic() - started, 2)
+                    snapshot = api.cancellation_snapshot
+                    observations = []
+
+                    def timed_snapshot(session, request_id):
+                        started = time.monotonic()
+                        expired = False
+                        try:
+                            return snapshot(session, request_id)
+                        except TimeoutError:
+                            expired = True
+                            raise
+                        finally:
+                            observations.append((expired, time.monotonic() - started))
+
+                    with mock.patch.object(api, 'cancellation_snapshot', side_effect=timed_snapshot):
+                        live.enforce_timeout(self.directory, api, 's')
+                    expected_timeouts = {'headers': [True], 'body': [True], 'post_ack': [False, True]}
+                    self.assertEqual([expired for expired, _ in observations], expected_timeouts.get(mode, [False]))
+                    for _, elapsed in observations:
+                        self.assertLess(elapsed, transport.CANCELLATION_SNAPSHOT_SECONDS + 1)
                     self.assertTrue(server.observed)
                     self.assertTrue(all(auth == expected_auth for _, auth in server.observed))
                     meta = live.read(self.directory)
@@ -1047,6 +1064,76 @@ class ReviewRegressions(unittest.TestCase):
                 live.send(self.directory, 'new task', 'new')
         self.assertEqual((self.turn / 'result.txt').read_text(), 'final prior result')
         self.assertEqual(json.loads((self.turn / 'status.json').read_text())['status'], 'complete')
+
+    def test_distinct_send_requires_durable_previous_timeout_projection(self):
+        old = {'request_id': 'm', 'status': 'interrupted', 'native_status': 'idle', 'text': 'partial output'}
+        live.remember(self.directory, old)
+        expected = {**old, **live.batch.timeout_diagnostic(2)}
+        meta = live.update(self.directory, current_result=expected,
+                           request_cancellation={'request_id': 'm', 'timeout_seconds': 2})
+        path = self.turn / 'status.json'
+        unrelated = self.directory / 'turn-unrelated'
+        unrelated.mkdir()
+        live.atomic(unrelated / 'status.json', {'request_id': 'other', 'status': 'complete'})
+        api = mock.Mock()
+        api.snapshot.return_value = old
+        atomic = live.atomic
+
+        def fail_projection(target, value):
+            if target == path:
+                raise OSError('status replace failed')
+            return atomic(target, value)
+
+        def stage(*args):
+            self.assertEqual(json.loads(path.read_text()), expected)
+            self.assertEqual(live.read(self.directory)['current_request_id'], 'm')
+            return 'next', {}
+
+        api.stage.side_effect = stage
+        with (mock.patch.object(worker, 'STATE', self.root), mock.patch.object(live, 'ensure_server'),
+              mock.patch.object(live, 'client', return_value=api)):
+            with worker.credit_lock():
+                worker.credit_save(False, None)
+            with mock.patch.object(live, 'atomic', side_effect=fail_projection):
+                for _ in range(2):
+                    with self.assertRaisesRegex(ValueError, 'prior request m in turn-one.*no task was staged'):
+                        live.send(self.directory, 'new task', 'new')
+                    self.assertEqual(live.read(self.directory), meta)
+                    self.assertEqual(json.loads(path.read_text()), old)
+                    self.assertEqual((self.turn / 'result.txt').read_text(), old['text'])
+            live.atomic(path, expected)
+            with mock.patch.object(worker, 'sync_directory', side_effect=OSError('directory sync failed')) as sync:
+                with self.assertRaisesRegex(ValueError, 'no task was staged.*directory sync failed'):
+                    live.send(self.directory, 'new task', 'new')
+                sync.assert_called_once_with(self.turn)
+            api.snapshot.assert_not_called()
+            api.stage.assert_not_called()
+            self.assertEqual(live.read(self.directory), meta)
+            self.assertEqual(live.send(self.directory, 'new task', 'new')['request_id'], 'next')
+
+        self.assertEqual(json.loads(path.read_text()), expected)
+        self.assertEqual(json.loads((unrelated / 'status.json').read_text()),
+                         {'request_id': 'other', 'status': 'complete'})
+        api.stage.assert_called_once()
+        api.dispatch.assert_called_once_with('s', 'next', {})
+
+    def test_distinct_send_rejects_unsettled_previous_timeout_after_stale_snapshot(self):
+        pending = {'request_id': 'm', 'timeout_seconds': 2}
+        retained = {'request_id': 'm', 'status': 'running', 'observed_boot_id': 'boot', 'observed_at_ns': 20}
+        live.remember(self.directory, retained)
+        live.update(self.directory, pending_timeout_cancellation=pending)
+        api = mock.Mock()
+        api.snapshot.return_value = {'request_id': 'm', 'status': 'interrupted', 'native_status': 'idle',
+                                     'observed_boot_id': 'boot', 'observed_at_ns': 10}
+        with (mock.patch.object(worker, 'STATE', self.root), mock.patch.object(live, 'ensure_server'),
+              mock.patch.object(live, 'client', return_value=api)):
+            with worker.credit_lock():
+                worker.credit_save(False, None)
+            with self.assertRaisesRegex(ValueError, 'unresolved timeout attribution.*no task was staged'):
+                live.send(self.directory, 'new task', 'new')
+        api.stage.assert_not_called()
+        self.assertEqual(live.read(self.directory)['pending_timeout_cancellation'], pending)
+        self.assertEqual(json.loads((self.turn / 'status.json').read_text()), retained)
 
     def test_controls_reject_starting_backend(self):
         from argparse import Namespace
@@ -1301,16 +1388,128 @@ class ReviewRegressions(unittest.TestCase):
             stream.close()
 
     def test_shutdown_publishes_intent_before_abort(self):
-        api = mock.Mock()
+        api = self.cancellation_api()
         api.abort.side_effect = lambda session: self.assertTrue(live.read(self.directory)['stop_requested'])
-        api.snapshot.return_value = {'request_id': 'm', 'status': 'interrupted', 'text': 'retained'}
+        api.snapshot.side_effect = OSError('final snapshot unavailable')
         api.request.return_value = {}
         def stopped(*args):
             live.update(self.directory, server_lifecycle='stopped')
             return True
-        with mock.patch.object(worker, 'STATE', self.root), mock.patch.object(live, 'client', return_value=api), mock.patch.object(live, 'signal_owned', side_effect=stopped), contextlib.redirect_stdout(__import__('io').StringIO()):
+        with (mock.patch.object(worker, 'STATE', self.root), mock.patch.object(live, 'client', return_value=api),
+              mock.patch.object(live, 'signal_owned', side_effect=stopped) as signal_owned,
+              contextlib.redirect_stdout(io.StringIO()) as output, contextlib.redirect_stderr(io.StringIO()) as errors):
             self.assertEqual(live.main(['shutdown', self.directory.name]), 0)
             api.abort.assert_called_once_with('s')
+            api.request.assert_called_once_with('GET', '/session/status')
+            signal_owned.assert_called_once()
+            self.assertEqual(json.loads(output.getvalue())['status'], 'stopped')
+            self.assertIn('final snapshot unavailable', errors.getvalue())
+
+    def test_explicit_abort_continues_when_pre_and_post_abort_result_text_cannot_be_retained(self):
+        pending = {'request_id': 'm', 'timeout_seconds': 2}
+        interrupted = {'request_id': 'm', 'status': 'interrupted', 'text': 'partial output'}
+        for action in ('cancel', 'shutdown'):
+            with self.subTest(action=action):
+                live.update(self.directory, current_result=None, request_cancellation=None,
+                            pending_timeout_cancellation=pending, server_lifecycle='running', stop_requested=False)
+                api = self.cancellation_api()
+                api.snapshot.return_value = interrupted
+                api.request.return_value = {}
+
+                def abort(session):
+                    meta = live.read(self.directory)
+                    self.assertIsNone(meta.get('pending_timeout_cancellation'))
+                    self.assertIsNone(meta.get('request_cancellation'))
+                    return True
+
+                def stopped(*args):
+                    live.update(self.directory, server_lifecycle='stopped')
+                    return True
+
+                api.abort.side_effect = abort
+                with (mock.patch.object(worker, 'STATE', self.root),
+                      mock.patch.object(live, 'client', return_value=api),
+                      mock.patch.object(worker, 'durable_text', side_effect=OSError('result.txt write failed')),
+                      mock.patch.object(live, 'signal_owned', side_effect=stopped) as signal_owned,
+                      contextlib.redirect_stdout(io.StringIO()) as output,
+                      contextlib.redirect_stderr(io.StringIO()) as errors):
+                    self.assertEqual(live.main([action, self.directory.name]), 0)
+
+                api.abort.assert_called_once_with('s')
+                self.assertEqual(signal_owned.call_count, 1 if action == 'shutdown' else 0)
+                self.assertEqual(json.loads(output.getvalue())['status'],
+                                 'stopped' if action == 'shutdown' else 'cancel_requested')
+                self.assertIn('before native abort: result.txt write failed', errors.getvalue())
+                self.assertIn('acknowledged native abort: result.txt write failed', errors.getvalue())
+                if action == 'shutdown':
+                    self.assertIn('cleanup was confirmed: result.txt write failed', errors.getvalue())
+                self.assertNotIn('reason', live.read(self.directory).get('current_result') or {})
+
+    def test_explicit_abort_requires_durable_settlement_of_competing_timeout(self):
+        pending = {'request_id': 'm', 'timeout_seconds': 2}
+        interrupted = {'request_id': 'm', 'status': 'interrupted', 'text': 'partial output'}
+        atomic = live.atomic
+        for retained in (False, True):
+            with self.subTest(retained=retained):
+                if retained:
+                    live.remember(self.directory, interrupted)
+                live.update(self.directory, pending_timeout_cancellation=pending)
+                api = self.cancellation_api()
+                api.snapshot.return_value = {'request_id': 'm', 'status': 'running'}
+
+                def fail_settlement(path, value):
+                    if path == self.directory / 'metadata.json' and value.get('pending_timeout_cancellation') is None:
+                        raise OSError('metadata sync failed')
+                    return atomic(path, value)
+
+                with (mock.patch.object(live, 'atomic', side_effect=fail_settlement),
+                      live.locked(self.directory / 'control.lock'),
+                      self.assertRaisesRegex(ValueError, 'durably settle.*native abort was not sent.*metadata sync failed')):
+                    live.cancel_request(self.directory, api, 's', live.read(self.directory))
+                api.abort.assert_not_called()
+                self.assertEqual(live.read(self.directory)['pending_timeout_cancellation'], pending)
+
+    def test_explicit_abort_reports_projection_failure_after_authoritative_settlement(self):
+        interruption = {'request_id': 'm', 'status': 'interrupted', 'text': 'partial output'}
+        cancellation = {'request_id': 'm', 'timeout_seconds': 2}
+        live.remember(self.directory, interruption)
+        live.update(self.directory, pending_timeout_cancellation=cancellation)
+        expected = {**interruption, **live.batch.timeout_diagnostic(2)}
+        atomic = live.atomic
+        api = self.cancellation_api()
+        api.abort.return_value = False
+
+        def fail_projection(path, result):
+            if path == self.turn / 'status.json':
+                self.assertEqual(live.read(self.directory)['current_result'], expected)
+                raise OSError('status projection write failed')
+            return atomic(path, result)
+
+        with (mock.patch.object(live, 'atomic', side_effect=fail_projection),
+              contextlib.redirect_stderr(io.StringIO()) as errors,
+              live.locked(self.directory / 'control.lock')):
+            live.cancel_request(self.directory, api, 's', live.read(self.directory))
+
+        api.abort.assert_called_once_with('s')
+        api.snapshot.assert_not_called()
+        self.assertIn('status projection write failed', errors.getvalue())
+        self.assertEqual(live.read(self.directory)['request_cancellation'], cancellation)
+        self.assertEqual(json.loads((self.turn / 'status.json').read_text()), interruption)
+
+    def test_shutdown_reports_unverified_owned_backend_after_optional_receipt_failure(self):
+        api = self.cancellation_api()
+        api.abort.return_value = True
+        api.snapshot.side_effect = OSError('snapshot unavailable')
+        api.request.return_value = {}
+        with (mock.patch.object(worker, 'STATE', self.root),
+              mock.patch.object(live, 'client', return_value=api),
+              mock.patch.object(live, 'signal_owned', return_value=False) as signal_owned,
+              contextlib.redirect_stderr(io.StringIO()) as errors,
+              self.assertRaisesRegex(ValueError, 'verified owned backend could not be signaled; shutdown not confirmed')):
+            live.main(['shutdown', self.directory.name])
+        self.assertEqual([call.args[1] for call in signal_owned.call_args_list], ['owner', 'native_server'])
+        self.assertIn('snapshot unavailable', errors.getvalue())
+        self.assertEqual(live.read(self.directory)['server_lifecycle'], 'running')
 
     def test_rollback_preserves_both_original_and_cleanup_errors(self):
         # The install's explicit cleanup diagnostic must retain the initiating failure.
