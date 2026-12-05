@@ -124,27 +124,80 @@ def reconcile_pending_timeout(meta, result):
         meta['request_cancellation'] = pending
 
 
-def amend_retained_timeout(directory, meta):
+def write_timeout_projection(turn, result):
+    try:
+        atomic(turn / 'status.json', result)
+    except OSError:
+        pass  # Metadata is authoritative; a later status read can repair this projection.
+
+
+def commit_retained_timeout(directory, meta, *, discard_pending=False):
     # Caller holds metadata.lock. The retained text has already been written.
     retained = meta.get('current_result') or {}
     reconcile_pending_timeout(meta, retained)
+    if discard_pending:
+        meta['pending_timeout_cancellation'] = None
     amended = with_timeout_diagnostic(retained, meta)
     if amended != retained:
-        atomic(directory / meta['latest_turn'] / 'status.json', amended)
         meta['current_result'] = amended
+    atomic(directory / 'metadata.json', meta)
+    if amended != retained:
+        write_timeout_projection(directory / meta['latest_turn'], amended)
+
+
+def recover_dispatch_before_manual_abort(directory, meta):
+    try:
+        if recover_confirmed_dispatch(directory, meta):
+            return True
+        retained = meta.get('current_result') or {}
+        if (meta.get('pending_dispatch') and retained.get('request_id') == meta.get('current_request_id')
+                and retained.get('status') == 'interrupted' and retained.get('execution_observed')):
+            confirm_dispatch(directory, meta, retained['request_id'], 'native_execution')
+            return True
+    except (OSError, ValueError):
+        pass  # The explicit abort can proceed even when dispatch proof is unavailable.
+    return False
+
+
+def reconcile_timeout_before_manual_abort(directory, api, session, request_id):
+    # Caller holds control.lock. Keep metadata.lock free during native observation.
+    with locked(directory / 'metadata.lock'):
+        meta = read(directory)
+        pending = meta.get('pending_timeout_cancellation') or {}
+        if pending.get('request_id') != request_id or meta.get('current_request_id') != request_id:
+            return
+        recovered = recover_dispatch_before_manual_abort(directory, meta)
+        retained = meta.get('current_result') or {}
+        definitive = (not meta.get('pending_dispatch') and retained.get('request_id') == request_id
+                      and definitive_result(retained))
+        if recovered or definitive:
+            commit_retained_timeout(directory, meta)
+        if definitive:
+            return
+    try:
+        observed = api.cancellation_snapshot(session, request_id)
+    except (OSError, ValueError):
+        observed = {}
+    if observed.get('request_id') == request_id and observed.get('status') == 'interrupted':
+        try:
+            remember(directory, observed)
+        except ValueError:
+            pass  # An invalid dispatch receipt cannot qualify an interruption.
+    # An observer can establish interruption while the pre-abort snapshot is in flight.
+    with locked(directory / 'metadata.lock'):
+        latest = read(directory)
+        pending = latest.get('pending_timeout_cancellation') or {}
+        if pending.get('request_id') == request_id == latest.get('current_request_id'):
+            recover_dispatch_before_manual_abort(directory, latest)
+            commit_retained_timeout(directory, latest, discard_pending=True)
 
 
 def cancel_request(directory, api, session, meta, timeout_seconds=None, *, require_interruption=False):
     # Caller holds control.lock, which orders cancellation against send and shutdown.
     request_id = meta.get('current_request_id')
-    if timeout_seconds is None and meta.get('pending_timeout_cancellation'):
-        # A later interruption could come from this explicit abort.
-        with locked(directory / 'metadata.lock'):
-            latest = read(directory)
-            pending = latest.get('pending_timeout_cancellation') or {}
-            if request_id and pending.get('request_id') == request_id == latest.get('current_request_id'):
-                latest['pending_timeout_cancellation'] = None
-                atomic(directory / 'metadata.json', latest)
+    pending = meta.get('pending_timeout_cancellation') or {}
+    if timeout_seconds is None and request_id and pending.get('request_id') == request_id:
+        reconcile_timeout_before_manual_abort(directory, api, session, request_id)
     if api.abort(session) is not True or not request_id:
         return
     interrupted = None
@@ -179,8 +232,7 @@ def cancel_request(directory, api, session, meta, timeout_seconds=None, *, requi
                 latest['request_cancellation'] = cancellation
                 latest['pending_timeout_cancellation'] = None
             # An observer can retain the interruption while abort is in flight.
-            amend_retained_timeout(directory, latest)
-            atomic(directory / 'metadata.json', latest)
+            commit_retained_timeout(directory, latest)
     if interrupted is not None:
         remember(directory, interrupted)
 
@@ -268,6 +320,39 @@ def confirm_dispatch(directory, meta, message, proof):
     meta['pending_dispatch'] = None
 
 
+def recover_confirmed_dispatch(directory, meta):
+    # Caller holds metadata.lock. Receipt acknowledgement can precede metadata.
+    turn = meta.get('pending_dispatch')
+    if not turn:
+        return False
+    receipt = json.loads((directory / turn / 'receipt.json').read_text())
+    if receipt.get('dispatch_status') != 'confirmed' or receipt.get('request_id') != meta.get('current_request_id'):
+        return False
+    meta['pending_dispatch'] = None
+    return True
+
+
+def repair_timeout_projection(directory, meta):
+    if not (meta.get('request_cancellation') or {}).get('timeout_seconds'):
+        return
+    with locked(directory / 'metadata.lock'):
+        latest = read(directory)
+        if (latest.get('current_request_id') != meta.get('current_request_id')
+                or latest.get('latest_turn') != meta.get('latest_turn')):
+            return
+        retained = latest.get('current_result') or {}
+        decorated = with_timeout_diagnostic(retained, latest)
+        if decorated is retained or decorated != retained:
+            return
+        turn = directory / latest['latest_turn']
+        try:
+            projection = json.loads((turn / 'status.json').read_text())
+        except (OSError, ValueError):
+            projection = None
+        if projection != retained:
+            write_timeout_projection(turn, retained)
+
+
 def remember(directory, result):
     meta = read(directory)
     with locked(directory / 'metadata.lock'):
@@ -300,12 +385,15 @@ def remember(directory, result):
         if result.get('execution_observed'):
             confirm_dispatch(directory, meta, result['request_id'], 'native_execution')
         reconcile_pending_timeout(meta, result)
-        result = with_timeout_diagnostic(result, meta)
+        decorated = with_timeout_diagnostic(result, meta)
         turn = directory / meta['latest_turn']
-        atomic(turn / 'status.json', result)
-        batch.durable_text(turn / 'result.txt', result.get('text', ''))
-        meta.update(status=result['status'], current_result=result)
+        if decorated is result:
+            atomic(turn / 'status.json', result)
+        batch.durable_text(turn / 'result.txt', decorated.get('text', ''))
+        meta.update(status=decorated['status'], current_result=decorated)
         atomic(directory / 'metadata.json', meta)
+        if decorated is not result:
+            write_timeout_projection(turn, decorated)
     if result.get('error'):
         latch_request_error(directory, result['error'], result['request_id'])
 
@@ -686,23 +774,17 @@ def _send(directory, task, submission_id=None):
             with locked(directory / 'metadata.lock'):
                 latest = read(directory)
                 confirm_dispatch(directory, latest, message, 'native_acknowledgement')
-                amend_retained_timeout(directory, latest)
-                atomic(directory / 'metadata.json', latest)
+                commit_retained_timeout(directory, latest)
         return {'run_id': directory.name, 'session_id': meta['session_id'], 'request_id': message, 'status': 'queued'}
 
 
 def status(directory):
     meta = read(directory)
     if meta.get('pending_dispatch'):
-        # Receipt acknowledgement may have committed just before an owner crash.
         with locked(directory / 'metadata.lock'):
             meta = read(directory)
-            if meta.get('pending_dispatch'):
-                receipt = json.loads((directory / meta['pending_dispatch'] / 'receipt.json').read_text())
-                if receipt.get('dispatch_status') == 'confirmed' and receipt.get('request_id') == meta.get('current_request_id'):
-                    meta['pending_dispatch'] = None
-                    amend_retained_timeout(directory, meta)
-                    atomic(directory / 'metadata.json', meta)
+            if recover_confirmed_dispatch(directory, meta):
+                commit_retained_timeout(directory, meta)
     if meta.get('pending_submission') or not meta.get('current_request_id'):
         return {'run_id': directory.name, 'status': 'incomplete', 'native_status': 'unknown',
                 'server_lifecycle': meta.get('server_lifecycle'), 'pending_submission': meta.get('pending_submission'),
@@ -728,6 +810,7 @@ def status(directory):
                 'failure_reason': 'backend_stopped_without_terminal_receipt',
                 'message': 'Native termination outcome is unknown; partial text/side effects are retained. Inspect before an explicit follow-up; nothing was replayed.'}
     latest = read(directory)
+    repair_timeout_projection(directory, latest)
     if result.get('request_id') != latest.get('current_request_id'):
         # Never relabel an older observation as a newly admitted request.
         result = latest.get('current_result') or {}

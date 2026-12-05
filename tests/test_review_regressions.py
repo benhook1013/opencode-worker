@@ -566,11 +566,17 @@ class ReviewRegressions(unittest.TestCase):
             live.update(self.directory, server_lifecycle='stopped')
             return True
 
-        for action in ('cancel', 'shutdown'):
-            with self.subTest(action=action):
+        for action, pre_abort, receipt_request in (
+                ('cancel', OSError('transport unavailable'), None),
+                ('shutdown', interrupted, 'm'),
+                ('cancel', {**interrupted, 'execution_observed': True}, 'other')):
+            with self.subTest(action=action, pre_abort=pre_abort, receipt_request=receipt_request):
+                pending_dispatch = self.turn.name if receipt_request else None
+                if pending_dispatch:
+                    live.atomic(self.turn / 'receipt.json', {'request_id': receipt_request, 'dispatch_status': 'pending'})
                 live.update(self.directory, timeout_seconds=2, submitted_at=time.time() - 5,
                             current_result=None, request_cancellation=None, stop_requested=False,
-                            server_lifecycle='running')
+                            server_lifecycle='running', pending_dispatch=pending_dispatch)
                 api = self.cancellation_api()
                 api.snapshot.side_effect = [queued, OSError('confirmation unavailable')]
                 api.abort.return_value = True
@@ -578,13 +584,14 @@ class ReviewRegressions(unittest.TestCase):
                 self.assertIsNotNone(live.read(self.directory).get('pending_timeout_cancellation'))
 
                 def abort(session):
+                    self.assertEqual(api.snapshot.call_count, 3)
+                    self.assertIsNone(live.read(self.directory).get('pending_timeout_cancellation'))
                     live.remember(self.directory, interrupted)
                     self.assertEqual(live.read(self.directory)['current_result'], interrupted)
                     return True
 
                 api.abort.side_effect = abort
-                api.snapshot.side_effect = None
-                api.snapshot.return_value = interrupted
+                api.snapshot.side_effect = [pre_abort, interrupted, interrupted]
                 api.request.return_value = {}
                 with (mock.patch.object(worker, 'STATE', self.root),
                       mock.patch.object(live, 'client', return_value=api),
@@ -594,8 +601,53 @@ class ReviewRegressions(unittest.TestCase):
 
                 meta = live.read(self.directory)
                 self.assertEqual(meta['request_cancellation'], {'request_id': 'm', 'timeout_seconds': None})
+                self.assertEqual(meta.get('pending_dispatch'), pending_dispatch)
                 self.assertIsNone(meta.get('pending_timeout_cancellation'))
                 self.assertEqual(json.loads((self.turn / 'status.json').read_text()), interrupted)
+
+    def test_explicit_abort_preserves_proven_queued_timeout(self):
+        interrupted = {'request_id': 'm', 'status': 'interrupted', 'text': 'partial output',
+                       'error': {'name': 'MessageAbortedError'}}
+        cancellation = {'request_id': 'm', 'timeout_seconds': 2}
+        for proof in ('retained', 'dispatch_receipt', 'retained_execution', 'snapshot', 'racing_observer'):
+            with self.subTest(proof=proof):
+                observed = ({**interrupted, 'execution_observed': True}
+                            if proof in ('retained_execution', 'snapshot') else interrupted)
+                expected = {**observed, **live.batch.timeout_diagnostic(2)}
+                live.update(self.directory, current_result=None, request_cancellation=None,
+                            pending_timeout_cancellation=None, pending_dispatch=None)
+                if proof in ('retained', 'dispatch_receipt', 'retained_execution'):
+                    live.remember(self.directory, observed)
+                if proof in ('dispatch_receipt', 'retained_execution', 'snapshot'):
+                    live.atomic(self.turn / 'receipt.json', {'request_id': 'm',
+                        'dispatch_status': 'confirmed' if proof == 'dispatch_receipt' else 'pending'})
+                    live.update(self.directory, pending_dispatch=self.turn.name)
+                live.update(self.directory, pending_timeout_cancellation=cancellation)
+                api = self.cancellation_api()
+
+                def snapshot(session, request_id):
+                    if proof == 'racing_observer':
+                        live.remember(self.directory, interrupted)
+                        raise OSError('transport unavailable')
+                    return observed
+
+                def abort(session):
+                    meta = live.read(self.directory)
+                    self.assertEqual(meta['request_cancellation'], cancellation)
+                    self.assertIsNone(meta['pending_timeout_cancellation'])
+                    self.assertIsNone(meta.get('pending_dispatch'))
+                    self.assertEqual(meta['current_result'], expected)
+                    self.assertEqual(api.snapshot.call_count, 1 if proof in ('snapshot', 'racing_observer') else 0)
+                    return True
+
+                api.snapshot.side_effect = snapshot
+                api.abort.side_effect = abort
+                with live.locked(self.directory / 'control.lock'):
+                    live.cancel_request(self.directory, api, 's', live.read(self.directory))
+
+                api.abort.assert_called_once_with('s')
+                self.assertEqual(json.loads((self.turn / 'status.json').read_text()), expected)
+                self.assertEqual((self.turn / 'result.txt').read_text(), interrupted['text'])
 
     def test_timeout_after_queued_abort_preserves_manual_cancellation(self):
         live.update(self.directory, timeout_seconds=2, submitted_at=time.time() - 5,
@@ -674,6 +726,84 @@ class ReviewRegressions(unittest.TestCase):
         self.assertEqual(meta['current_result'], expected)
         self.assertEqual(json.loads((self.turn / 'status.json').read_text()), expected)
         self.assertEqual((self.turn / 'result.txt').read_text(), interrupted['text'])
+
+    def test_timeout_projection_failure_preserves_metadata_and_repairs_on_status(self):
+        cancellation = {'request_id': 'm', 'timeout_seconds': 2}
+        interruption = {'request_id': 'm', 'status': 'interrupted', 'text': 'retained text'}
+        atomic = live.atomic
+        status_path = self.turn / 'status.json'
+        for source, lifecycle in (('retained', 'stopped'), ('fresh', 'running')):
+            with self.subTest(source=source, lifecycle=lifecycle):
+                live.update(self.directory, current_result=None, request_cancellation=None,
+                            pending_timeout_cancellation=None, server_lifecycle=lifecycle,
+                            timeout_seconds=2, submitted_at=time.time() - 5)
+                if source == 'retained':
+                    result = interruption
+                    api = self.cancellation_api()
+                    api.snapshot.return_value = {'request_id': 'm', 'status': 'running'}
+
+                    def abort(session):
+                        live.remember(self.directory, interruption)
+                        return True
+
+                    api.abort.side_effect = abort
+                else:
+                    live.remember(self.directory, interruption)
+                    live.update(self.directory, pending_timeout_cancellation=cancellation)
+                    result = {**interruption, 'text': 'fresh text'}
+
+                expected = {**result, **live.batch.timeout_diagnostic(2)}
+                faults = []
+
+                def fail_projection(path, value):
+                    if path == status_path and value == expected:
+                        meta = live.read(self.directory)
+                        self.assertEqual(meta['request_cancellation'], cancellation)
+                        self.assertEqual(meta['current_result'], expected)
+                        self.assertEqual((self.turn / 'result.txt').read_text(), result['text'])
+                        faults.append(path)
+                        raise OSError('status projection write failed')
+                    return atomic(path, value)
+
+                with mock.patch.object(live, 'atomic', side_effect=fail_projection):
+                    if source == 'retained':
+                        live.enforce_timeout(self.directory, api, 's')
+                    else:
+                        live.remember(self.directory, result)
+
+                self.assertEqual(faults, [status_path])
+                self.assertEqual(json.loads(status_path.read_text()), interruption)
+                with mock.patch.object(live, 'client', side_effect=OSError('native unavailable')) as client:
+                    self.assertEqual(live.status(self.directory).get('reason'), 'timeout')
+                self.assertEqual(client.call_count, 0 if lifecycle == 'stopped' else 1)
+                self.assertEqual(json.loads(status_path.read_text()), expected)
+
+    def test_timeout_projection_repair_does_not_touch_superseded_turn(self):
+        interrupted = {'request_id': 'm', 'status': 'interrupted', 'text': 'old'}
+        live.remember(self.directory, interrupted)
+        live.update(self.directory, current_result={**interrupted, **live.batch.timeout_diagnostic(2)},
+                    request_cancellation={'request_id': 'm', 'timeout_seconds': 2}, server_lifecycle='stopped')
+        next_turn = self.directory / 'turn-two'
+        next_turn.mkdir()
+        next_result = {'request_id': 'next', 'status': 'running', 'text': ''}
+        live.atomic(next_turn / 'status.json', next_result)
+        original_lock = live.locked
+
+        @contextlib.contextmanager
+        def advancing_lock(path, **kwargs):
+            with original_lock(path, **kwargs):
+                self.assertEqual(path.name, 'metadata.lock')
+                meta = live.read(self.directory)
+                meta.update(current_request_id='next', latest_turn=next_turn.name, current_result=next_result,
+                            request_cancellation=None)
+                live.atomic(self.directory / 'metadata.json', meta)
+                yield
+
+        with mock.patch.object(live, 'locked', side_effect=advancing_lock):
+            live.status(self.directory)
+
+        self.assertEqual(json.loads((self.turn / 'status.json').read_text()), interrupted)
+        self.assertEqual(json.loads((next_turn / 'status.json').read_text()), next_result)
 
     def test_timeout_cannot_override_first_manual_cancellation(self):
         api = self.cancellation_api()
