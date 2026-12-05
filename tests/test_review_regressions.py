@@ -473,18 +473,37 @@ class ReviewRegressions(unittest.TestCase):
     def test_timeout_cannot_override_first_manual_cancellation(self):
         api = mock.Mock()
         api.abort.return_value = True
-        api.snapshot.return_value = {'request_id': 'm', 'status': 'running', 'native_status': 'busy'}
+        result = {'request_id': 'm', 'status': 'interrupted', 'error': {'name': 'MessageAbortedError'}}
+        api.snapshot.return_value = result
         with (mock.patch.object(worker, 'STATE', self.root), mock.patch.object(live, 'client', return_value=api),
                 contextlib.redirect_stdout(io.StringIO())):
             self.assertEqual(live.main(['cancel', self.directory.name]), 0)
         live.update(self.directory, timeout_seconds=2, submitted_at=time.time() - 5)
         live.enforce_timeout(self.directory, api, 's')
-        api.abort.assert_has_calls([mock.call('s'), mock.call('s')])
+        api.abort.assert_called_once_with('s')
         self.assertEqual(live.read(self.directory)['request_cancellation'],
                          {'request_id': 'm', 'timeout_seconds': None})
+        self.assertEqual(live.read(self.directory)['current_result'], result)
+        self.assertNotIn('reason', live.wait_result(self.directory, result, 'm'))
+
+    def test_unconfirmed_manual_abort_does_not_mask_later_timeout(self):
+        api = mock.Mock()
+        api.abort.return_value = True
+        api.snapshot.side_effect = [
+            {'request_id': 'm', 'status': 'queued', 'native_status': 'idle'},
+            {'request_id': 'm', 'status': 'running', 'native_status': 'busy'},
+        ]
+        with (mock.patch.object(worker, 'STATE', self.root), mock.patch.object(live, 'client', return_value=api),
+                contextlib.redirect_stdout(io.StringIO())):
+            self.assertEqual(live.main(['cancel', self.directory.name]), 0)
+        self.assertIsNone(live.read(self.directory).get('request_cancellation'))
+
+        live.update(self.directory, timeout_seconds=2, submitted_at=time.time() - 5)
+        live.enforce_timeout(self.directory, api, 's')
         result = {'request_id': 'm', 'status': 'interrupted', 'error': {'name': 'MessageAbortedError'}}
         live.remember(self.directory, result)
-        self.assertNotIn('reason', live.wait_result(self.directory, result, 'm'))
+        self.assertEqual(api.abort.call_count, 2)
+        self.assertEqual(live.wait_result(self.directory, result, 'm')['reason'], 'timeout')
 
     def test_timeout_respects_recently_completed_or_aborted_native_request(self):
         live.update(self.directory, timeout_seconds=2, submitted_at=time.time() - 5)

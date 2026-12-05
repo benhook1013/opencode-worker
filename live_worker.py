@@ -106,12 +106,26 @@ def owner_alive(meta):
     return bool(pid and ticks and process_identity(pid) == ticks)
 
 
-def cancel_request(directory, api, session, meta, timeout_seconds=None):
+def cancel_request(directory, api, session, meta, timeout_seconds=None, *, require_interruption=False):
     # Caller holds control.lock, which orders cancellation against send and shutdown.
     request_id = meta.get('current_request_id')
     previous = meta.get('request_cancellation') or {}
-    if api.abort(session) is True and request_id and previous.get('request_id') != request_id:
+    if api.abort(session) is not True or not request_id:
+        return
+    interrupted = None
+    if timeout_seconds is None or require_interruption:
+        # An acknowledged abort can leave a queued request untouched.
+        try:
+            observed = api.snapshot(session, request_id)
+        except (OSError, ValueError):
+            return
+        if observed.get('request_id') != request_id or observed.get('status') != 'interrupted':
+            return
+        interrupted = observed
+    if previous.get('request_id') != request_id:
         update(directory, request_cancellation={'request_id': request_id, 'timeout_seconds': timeout_seconds})
+    if interrupted is not None:
+        remember(directory, interrupted)
 
 
 def enforce_timeout(directory, api, session, stopping=None):
@@ -142,21 +156,9 @@ def enforce_timeout(directory, api, session, stopping=None):
         # timeout only when the same request is observed interrupted. Execution
         # can start between this snapshot and abort, so inspect the result of a
         # positive acknowledgement before deciding whether to retry.
-        if current.get('status') == 'queued' and current.get('native_status') == 'idle':
-            if api.abort(session) is True:
-                try:
-                    after_abort = api.snapshot(session, request_id)
-                except (OSError, ValueError):
-                    return
-                if (after_abort.get('request_id') == request_id
-                        and after_abort.get('status') == 'interrupted'):
-                    previous = meta.get('request_cancellation') or {}
-                    if previous.get('request_id') != request_id:
-                        update(directory, request_cancellation={
-                            'request_id': request_id, 'timeout_seconds': timeout})
-                    remember(directory, after_abort)
-            return
-        cancel_request(directory, api, session, meta, timeout_seconds=timeout)
+        queued_idle = current.get('status') == 'queued' and current.get('native_status') == 'idle'
+        cancel_request(directory, api, session, meta, timeout_seconds=timeout,
+                       require_interruption=queued_idle)
 
 
 def with_timeout_diagnostic(result, meta):
