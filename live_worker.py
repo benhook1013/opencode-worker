@@ -732,10 +732,14 @@ def start(args):
     command_env = {}
     if args.allow_commands:
         command_env = {'PATH': os.environ.get('PATH', '/usr/bin:/bin')}
-        for name in ('JAVA_HOME', 'GRADLE_USER_HOME', 'DOCKER_HOST', 'DOCKER_CONTEXT'):
+        for name in ('JAVA_HOME', 'GRADLE_USER_HOME', 'GOCACHE', 'GOMODCACHE', 'DOCKER_HOST', 'DOCKER_CONTEXT'):
             if os.environ.get(name):
                 command_env[name] = os.environ[name]
+        # Build caches are shared with the user: a per-run HOME would otherwise give
+        # every run its own Go build and module cache that nothing ever removes.
         command_env.setdefault('GRADLE_USER_HOME', str(Path.home() / '.gradle'))
+        command_env.setdefault('GOCACHE', str(Path.home() / '.cache/go-build'))
+        command_env.setdefault('GOMODCACHE', str(Path.home() / 'go/pkg/mod'))
     atomic(directory / 'settings.json', settings)
     with (directory / 'server-auth').open('w') as password_file:
         os.fchmod(password_file.fileno(), 0o600)
