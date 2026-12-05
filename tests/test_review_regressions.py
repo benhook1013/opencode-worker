@@ -470,6 +470,27 @@ class ReviewRegressions(unittest.TestCase):
         self.assertNotIn('reason', live.status(self.directory))
         self.assertEqual(json.loads((self.turn / 'status.json').read_text())['reason'], 'timeout')
 
+    def test_timeout_amends_interruption_retained_during_abort(self):
+        live.update(self.directory, timeout_seconds=2, submitted_at=time.time() - 5)
+        interrupted = {'request_id': 'm', 'status': 'interrupted', 'native_status': 'idle',
+                       'error': {'name': 'MessageAbortedError'}, 'text': 'partial output'}
+        api = mock.Mock()
+        api.snapshot.return_value = {'request_id': 'm', 'status': 'running', 'native_status': 'busy'}
+
+        def abort(session):
+            live.remember(self.directory, interrupted)
+            return True
+
+        api.abort.side_effect = abort
+        live.enforce_timeout(self.directory, api, 's')
+
+        expected = {**interrupted, **live.batch.timeout_diagnostic(2)}
+        meta = live.read(self.directory)
+        self.assertEqual(meta['request_cancellation'], {'request_id': 'm', 'timeout_seconds': 2})
+        self.assertEqual(meta['current_result'], expected)
+        self.assertEqual(json.loads((self.turn / 'status.json').read_text()), expected)
+        self.assertEqual((self.turn / 'result.txt').read_text(), interrupted['text'])
+
     def test_timeout_cannot_override_first_manual_cancellation(self):
         api = mock.Mock()
         api.abort.return_value = True
@@ -521,13 +542,19 @@ class ReviewRegressions(unittest.TestCase):
         live.update(self.directory, timeout_seconds=2, submitted_at=time.time() - 5)
         api = mock.Mock()
         api.snapshot.return_value = {'request_id': 'm', 'status': 'running', 'native_status': 'busy'}
-        api.abort.return_value = True
-        live.enforce_timeout(self.directory, api, 's')
         result = {'request_id': 'm', 'status': 'complete', 'native_status': 'idle', 'text': 'finished'}
-        live.remember(self.directory, result)
+
+        def abort(session):
+            live.remember(self.directory, result)
+            return True
+
+        api.abort.side_effect = abort
+        live.enforce_timeout(self.directory, api, 's')
+
+        self.assertEqual(live.read(self.directory)['current_result'], result)
+        self.assertEqual(json.loads((self.turn / 'status.json').read_text()), result)
         with mock.patch.object(live, 'client', return_value=api):
             self.assertNotIn('reason', live.wait(self.directory))
-        self.assertEqual(live.read(self.directory)['current_result'], result)
 
     def test_timeout_does_not_claim_ambiguous_native_abort(self):
         live.update(self.directory, timeout_seconds=2, submitted_at=time.time() - 5)

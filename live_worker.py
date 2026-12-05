@@ -110,7 +110,6 @@ def owner_alive(meta):
 def cancel_request(directory, api, session, meta, timeout_seconds=None, *, require_interruption=False):
     # Caller holds control.lock, which orders cancellation against send and shutdown.
     request_id = meta.get('current_request_id')
-    previous = meta.get('request_cancellation') or {}
     if api.abort(session) is not True or not request_id:
         return
     interrupted = None
@@ -123,8 +122,20 @@ def cancel_request(directory, api, session, meta, timeout_seconds=None, *, requi
         if observed.get('request_id') != request_id or observed.get('status') != 'interrupted':
             return
         interrupted = observed
-    if previous.get('request_id') != request_id:
-        update(directory, request_cancellation={'request_id': request_id, 'timeout_seconds': timeout_seconds})
+    with locked(directory / 'metadata.lock'):
+        latest = read(directory)
+        if latest.get('current_request_id') != request_id:
+            return
+        previous = latest.get('request_cancellation') or {}
+        if previous.get('request_id') != request_id:
+            latest['request_cancellation'] = {'request_id': request_id, 'timeout_seconds': timeout_seconds}
+            # An observer can retain the interruption while abort is in flight.
+            retained = latest.get('current_result') or {}
+            amended = with_timeout_diagnostic(retained, latest)
+            if amended != retained:
+                atomic(directory / latest['latest_turn'] / 'status.json', amended)
+                latest['current_result'] = amended
+            atomic(directory / 'metadata.json', latest)
     if interrupted is not None:
         remember(directory, interrupted)
 
