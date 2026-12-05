@@ -5,12 +5,15 @@ import http.client
 import json
 from pathlib import Path
 import socket
+import subprocess
+import sys
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 
 DISPATCH_GRACE_SECONDS = 10
+CANCELLATION_SNAPSHOT_SECONDS = 1
 REQUEST_MARKER = 'opencode_worker_request_id'
 
 
@@ -179,6 +182,38 @@ class NativeClient:
 
     def abort(self, session_id):
         return self.request('POST', f'/session/{session_id}/abort', {})
+
+    def cancellation_snapshot(self, session_id, message_id):
+        # urllib's per-I/O timeouts cannot bound a trickling HTTP response.
+        # Isolate this read so cancellation can kill and reap it without touching SSE.
+        deadline = time.monotonic() + CANCELLATION_SNAPSHOT_SECONDS
+        key = (session_id, message_id)
+        payload = json.dumps({
+            'url': self.url, 'directory': self.directory, 'authorization': self.authorization,
+            'session_id': session_id, 'message_id': message_id,
+            'dispatch': self.dispatch_context.get(key), 'idle': self.idle_unfinished.get(key),
+        }).encode()
+        with subprocess.Popen(
+                [sys.executable, '-I', '-S', str(Path(__file__).resolve()), '--cancellation-snapshot'],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                close_fds=True, env={}) as child:
+            try:
+                output, _ = child.communicate(payload, timeout=max(0, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                raise TimeoutError('Native cancellation observation deadline expired') from None
+            finally:
+                if child.poll() is None:
+                    child.kill()
+        if child.returncode != 0:
+            raise ConnectionError('Native cancellation observation was unavailable')
+        response = json.loads(output)
+        if time.monotonic() >= deadline:
+            raise TimeoutError('Native cancellation observation deadline expired')
+        if response['idle'] is None:
+            self.idle_unfinished.pop(key, None)
+        else:
+            self.idle_unfinished[key] = tuple(response['idle'])
+        return response['result']
 
     def messages_since(self, session_id, message_id):
         path = f'/session/{session_id}/message?limit=100'
@@ -398,3 +433,20 @@ def live_settings(settings, *, allow_commands=False, long_context=False, shell_p
     else:
         settings['compaction']['reserved'] = compaction_reserved(limits)
     return settings
+
+
+def _cancellation_snapshot_child():
+    payload = json.load(sys.stdin.buffer)
+    api = NativeClient(payload['url'], '', payload['directory'])
+    api.authorization = payload['authorization']
+    key = (payload['session_id'], payload['message_id'])
+    if payload['dispatch'] is not None:
+        api.dispatch_context[key] = payload['dispatch']
+    if payload['idle'] is not None:
+        api.idle_unfinished[key] = tuple(payload['idle'])
+    result = api.snapshot(*key)
+    json.dump({'result': result, 'idle': api.idle_unfinished.get(key)}, sys.stdout)
+
+
+if __name__ == '__main__' and sys.argv[1:] == ['--cancellation-snapshot']:
+    _cancellation_snapshot_child()

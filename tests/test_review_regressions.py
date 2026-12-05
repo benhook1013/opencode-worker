@@ -1,6 +1,7 @@
 """Regression coverage for the latest hosted review, without live provider access."""
 import contextlib
 import http.client
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
 import os
@@ -30,6 +31,11 @@ class ReviewRegressions(unittest.TestCase):
             'current_request_id': 'm', 'latest_turn': self.turn.name, 'worktree': str(self.root / 'project'),
             'model': 'openai/gpt-6-luna', 'reasoning': 'high', 'server_lifecycle': 'running'})
         (self.root / 'project').mkdir()
+
+    def cancellation_api(self):
+        api = mock.Mock()
+        api.cancellation_snapshot = api.snapshot
+        return api
 
     def test_wait_recovers_retained_result_when_backend_stops_before_connect(self):
         api = mock.Mock()
@@ -368,7 +374,7 @@ class ReviewRegressions(unittest.TestCase):
 
     def test_timeout_is_enforced_without_events(self):
         live.update(self.directory, timeout_seconds=2, submitted_at=time.time() - 5)
-        api = mock.Mock()
+        api = self.cancellation_api()
         api.snapshot.return_value = {'request_id': 'm', 'status': 'running', 'native_status': 'busy'}
         api.abort.return_value = True
         live.enforce_timeout(self.directory, api, 's')
@@ -378,7 +384,7 @@ class ReviewRegressions(unittest.TestCase):
 
     def test_timeout_retries_after_queued_idle_ack_and_attributes_when_running(self):
         live.update(self.directory, timeout_seconds=2, submitted_at=time.time() - 5)
-        api = mock.Mock()
+        api = self.cancellation_api()
         api.snapshot.side_effect = [
             {'request_id': 'm', 'status': 'queued', 'native_status': 'idle'},
             {'request_id': 'm', 'status': 'queued', 'native_status': 'idle'},
@@ -399,7 +405,7 @@ class ReviewRegressions(unittest.TestCase):
         queued = {'request_id': 'm', 'status': 'queued', 'native_status': 'idle'}
         interrupted = {'request_id': 'm', 'status': 'interrupted', 'native_status': 'idle',
                        'error': {'name': 'MessageAbortedError'}, 'text': 'partial output'}
-        api = mock.Mock()
+        api = self.cancellation_api()
         api.snapshot.side_effect = [queued, interrupted]
         api.abort.return_value = True
 
@@ -418,7 +424,7 @@ class ReviewRegressions(unittest.TestCase):
         queued = {'request_id': 'm', 'status': 'queued', 'native_status': 'idle'}
         interrupted = {'request_id': 'm', 'status': 'interrupted', 'native_status': 'idle',
                        'error': {'name': 'MessageAbortedError'}, 'text': 'partial output'}
-        api = mock.Mock()
+        api = self.cancellation_api()
         api.snapshot.side_effect = [queued, OSError('confirmation unavailable')]
         api.abort.return_value = True
 
@@ -442,7 +448,7 @@ class ReviewRegressions(unittest.TestCase):
         live.update(self.directory, timeout_seconds=2, submitted_at=time.time() - 5)
         queued = {'request_id': 'm', 'status': 'queued', 'native_status': 'idle'}
         interrupted = {'request_id': 'm', 'status': 'interrupted', 'text': 'partial output'}
-        api = mock.Mock()
+        api = self.cancellation_api()
         api.snapshot.side_effect = [queued, OSError('confirmation unavailable')]
 
         def abort(session):
@@ -461,7 +467,7 @@ class ReviewRegressions(unittest.TestCase):
         live.update(self.directory, timeout_seconds=2, submitted_at=time.time() - 5)
         queued = {'request_id': 'm', 'status': 'queued', 'native_status': 'idle'}
         running = {'request_id': 'm', 'status': 'running', 'native_status': 'busy'}
-        api = mock.Mock()
+        api = self.cancellation_api()
         api.snapshot.side_effect = [queued, ValueError('confirmation unavailable'), queued, queued, running]
         api.abort.return_value = True
 
@@ -483,22 +489,74 @@ class ReviewRegressions(unittest.TestCase):
 
     def test_queued_timeout_discards_acknowledgement_without_qualified_interruption(self):
         queued = {'request_id': 'm', 'status': 'queued', 'native_status': 'idle'}
-        for status, pending_dispatch in (('complete', None), ('failed', None), ('interrupted', self.turn.name)):
-            with self.subTest(status=status, pending_dispatch=pending_dispatch):
+        for status in ('complete', 'failed'):
+            with self.subTest(status=status):
+                receipt = self.turn / 'receipt.json'
+                live.atomic(receipt, {'request_id': 'm', 'dispatch_status': 'pending'})
                 live.update(self.directory, timeout_seconds=2, submitted_at=time.time() - 5,
-                            current_result=None, pending_dispatch=pending_dispatch)
-                api = mock.Mock()
+                            current_result=None, pending_dispatch=self.turn.name, server_lifecycle='stopped')
+                api = self.cancellation_api()
                 api.snapshot.side_effect = [queued, OSError('confirmation unavailable')]
                 api.abort.return_value = True
                 live.enforce_timeout(self.directory, api, 's')
 
                 result = {'request_id': 'm', 'status': status}
                 live.remember(self.directory, result)
+                self.assertIsNotNone(live.read(self.directory).get('pending_timeout_cancellation'))
+                self.assertEqual(live.status(self.directory)['failure_reason'], 'dispatch_unconfirmed')
+                live.atomic(receipt, {'request_id': 'm', 'dispatch_status': 'confirmed'})
+                self.assertEqual(live.status(self.directory)['status'], status)
 
                 meta = live.read(self.directory)
                 self.assertIsNone(meta.get('pending_timeout_cancellation'))
                 self.assertIsNone(meta.get('request_cancellation'))
                 self.assertEqual(meta['current_result'], result)
+
+    def test_queued_timeout_waits_for_exact_dispatch_confirmation(self):
+        queued = {'request_id': 'm', 'status': 'queued', 'native_status': 'idle'}
+        interrupted = {'request_id': 'm', 'status': 'interrupted', 'text': 'partial output',
+                       'observed_boot_id': 'fixture', 'observed_at_ns': 20}
+        for proof, confirmation in (('native_execution', OSError('confirmation unavailable')),
+                                    ('native_acknowledgement', interrupted)):
+            with self.subTest(proof=proof, confirmation=confirmation):
+                receipt = self.turn / 'receipt.json'
+                live.atomic(receipt, {'request_id': 'm', 'dispatch_status': 'pending'})
+                live.update(self.directory, timeout_seconds=2, submitted_at=time.time() - 5,
+                            current_result=None, pending_dispatch=self.turn.name,
+                            request_cancellation=None, pending_timeout_cancellation=None,
+                            server_lifecycle='stopped')
+                api = self.cancellation_api()
+                api.snapshot.side_effect = [queued, confirmation]
+                api.abort.return_value = True
+                live.enforce_timeout(self.directory, api, 's')
+
+                live.remember(self.directory, queued)
+                live.remember(self.directory, interrupted)
+                live.remember(self.directory, {**interrupted, 'execution_observed': True, 'observed_at_ns': 15})
+                live.remember(self.directory, {**interrupted, 'execution_observed': True, 'request_id': 'other'})
+                pending = live.read(self.directory)
+                self.assertEqual(pending['pending_dispatch'], self.turn.name)
+                self.assertEqual(pending['pending_timeout_cancellation'], {'request_id': 'm', 'timeout_seconds': 2})
+                self.assertIsNone(pending['request_cancellation'])
+                self.assertEqual(live.status(self.directory)['failure_reason'], 'dispatch_unconfirmed')
+                self.assertEqual(json.loads((self.turn / 'status.json').read_text()), interrupted)
+
+                if proof == 'native_execution':
+                    interrupted_with_proof = {**interrupted, 'execution_observed': True}
+                    live.remember(self.directory, interrupted_with_proof)
+                else:
+                    # Emulate a crash after the exact HTTP acknowledgement reached the receipt.
+                    live.atomic(receipt, {'request_id': 'm', 'dispatch_status': 'confirmed',
+                                          'dispatch_confirmation': proof})
+                    interrupted_with_proof = interrupted
+                expected = {**interrupted_with_proof, **live.batch.timeout_diagnostic(2)}
+                self.assertEqual(live.status(self.directory).get('reason'), 'timeout')
+                meta = live.read(self.directory)
+                self.assertIsNone(meta['pending_dispatch'])
+                self.assertIsNone(meta['pending_timeout_cancellation'])
+                self.assertEqual(meta['current_result'], expected)
+                self.assertEqual(json.loads((self.turn / 'status.json').read_text()), expected)
+                self.assertEqual((self.turn / 'result.txt').read_text(), interrupted['text'])
 
     def test_explicit_abort_disqualifies_unresolved_queued_timeout(self):
         queued = {'request_id': 'm', 'status': 'queued', 'native_status': 'idle'}
@@ -513,7 +571,7 @@ class ReviewRegressions(unittest.TestCase):
                 live.update(self.directory, timeout_seconds=2, submitted_at=time.time() - 5,
                             current_result=None, request_cancellation=None, stop_requested=False,
                             server_lifecycle='running')
-                api = mock.Mock()
+                api = self.cancellation_api()
                 api.snapshot.side_effect = [queued, OSError('confirmation unavailable')]
                 api.abort.return_value = True
                 live.enforce_timeout(self.directory, api, 's')
@@ -542,7 +600,7 @@ class ReviewRegressions(unittest.TestCase):
     def test_timeout_after_queued_abort_preserves_manual_cancellation(self):
         live.update(self.directory, timeout_seconds=2, submitted_at=time.time() - 5,
                     request_cancellation={'request_id': 'm', 'timeout_seconds': None})
-        api = mock.Mock()
+        api = self.cancellation_api()
         api.snapshot.side_effect = [
             {'request_id': 'm', 'status': 'queued', 'native_status': 'idle'},
             {'request_id': 'm', 'status': 'interrupted', 'native_status': 'idle',
@@ -557,7 +615,7 @@ class ReviewRegressions(unittest.TestCase):
         self.assertNotIn('reason', live.read(self.directory)['current_result'])
 
     def test_timeout_diagnostic_survives_late_wait_and_distinct_send(self):
-        api = mock.Mock()
+        api = self.cancellation_api()
         active = {'request_id': 'm', 'status': 'running', 'native_status': 'busy'}
         interrupted = {'request_id': 'm', 'status': 'interrupted', 'native_status': 'idle',
                        'error': {'name': 'MessageAbortedError', 'data': {'message': 'Aborted'}},
@@ -600,7 +658,7 @@ class ReviewRegressions(unittest.TestCase):
         live.update(self.directory, timeout_seconds=2, submitted_at=time.time() - 5)
         interrupted = {'request_id': 'm', 'status': 'interrupted', 'native_status': 'idle',
                        'error': {'name': 'MessageAbortedError'}, 'text': 'partial output'}
-        api = mock.Mock()
+        api = self.cancellation_api()
         api.snapshot.return_value = {'request_id': 'm', 'status': 'running', 'native_status': 'busy'}
 
         def abort(session):
@@ -618,7 +676,7 @@ class ReviewRegressions(unittest.TestCase):
         self.assertEqual((self.turn / 'result.txt').read_text(), interrupted['text'])
 
     def test_timeout_cannot_override_first_manual_cancellation(self):
-        api = mock.Mock()
+        api = self.cancellation_api()
         api.abort.return_value = True
         result = {'request_id': 'm', 'status': 'interrupted', 'error': {'name': 'MessageAbortedError'}}
         api.snapshot.return_value = result
@@ -634,7 +692,7 @@ class ReviewRegressions(unittest.TestCase):
         self.assertNotIn('reason', live.wait_result(self.directory, result, 'm'))
 
     def test_unconfirmed_manual_abort_does_not_mask_later_timeout(self):
-        api = mock.Mock()
+        api = self.cancellation_api()
         api.abort.return_value = True
         api.snapshot.side_effect = [
             {'request_id': 'm', 'status': 'queued', 'native_status': 'idle'},
@@ -654,7 +712,7 @@ class ReviewRegressions(unittest.TestCase):
 
     def test_timeout_respects_recently_completed_or_aborted_native_request(self):
         live.update(self.directory, timeout_seconds=2, submitted_at=time.time() - 5)
-        api = mock.Mock()
+        api = self.cancellation_api()
         for status in ('complete', 'interrupted'):
             with self.subTest(status=status):
                 live.update(self.directory, current_result=None)
@@ -666,7 +724,7 @@ class ReviewRegressions(unittest.TestCase):
 
     def test_timeout_acknowledgement_does_not_relabel_concurrent_completion(self):
         live.update(self.directory, timeout_seconds=2, submitted_at=time.time() - 5)
-        api = mock.Mock()
+        api = self.cancellation_api()
         api.snapshot.return_value = {'request_id': 'm', 'status': 'running', 'native_status': 'busy'}
         result = {'request_id': 'm', 'status': 'complete', 'native_status': 'idle', 'text': 'finished'}
 
@@ -684,7 +742,7 @@ class ReviewRegressions(unittest.TestCase):
 
     def test_timeout_does_not_claim_ambiguous_native_abort(self):
         live.update(self.directory, timeout_seconds=2, submitted_at=time.time() - 5)
-        api = mock.Mock()
+        api = self.cancellation_api()
         api.snapshot.side_effect = OSError('cannot observe')
         api.abort.return_value = True
         live.enforce_timeout(self.directory, api, 's')
@@ -693,6 +751,95 @@ class ReviewRegressions(unittest.TestCase):
         live.remember(self.directory, result)
         self.assertNotIn('reason', live.wait_result(self.directory, result, 'm'))
 
+    def test_cancellation_observation_bounds_stalled_and_trickling_http(self):
+        live.update(self.directory, timeout_seconds=2, submitted_at=time.time() - 5)
+        expected_auth = transport.NativeClient('http://127.0.0.1:1', 'fixture', '/tmp').authorization
+
+        class NativeFixture(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                self.server.observed.append((self.path, self.headers.get('Authorization')))
+                mode = self.server.mode
+                if mode == 'headers' or (mode == 'post_ack' and self.server.aborts):
+                    self.server.release.wait(3)
+                    return
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.end_headers()
+                if mode == 'body':
+                    for _ in range(60):
+                        if self.server.release.wait(0.05):
+                            return
+                        try:
+                            self.wfile.write(b' ')
+                        except OSError:
+                            self.server.disconnected.set()
+                            return
+                    return
+                if self.path.startswith('/session/s/message?'):
+                    data = [{'info': {'id': 'm', 'role': 'user'}, 'parts': []}]
+                    if mode == 'complete':
+                        data.append({'info': {'id': 'n', 'role': 'assistant', 'parentID': 'm',
+                                              'finish': 'stop', 'time': {'completed': 1}},
+                                     'parts': [{'type': 'text', 'text': 'finished'}]})
+                elif self.path.startswith('/question?'):
+                    data = []
+                else:
+                    data = {}
+                self.wfile.write(json.dumps(data).encode())
+
+            def do_POST(self):
+                self.server.aborts.append((self.path, self.headers.get('Authorization')))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'true')
+
+        for mode in ('headers', 'body', 'post_ack', 'complete', 'confirmed_idle'):
+            with self.subTest(mode=mode), ThreadingHTTPServer(('127.0.0.1', 0), NativeFixture) as server:
+                live.update(self.directory, current_result=None, pending_timeout_cancellation=None)
+                server.mode, server.observed, server.aborts = mode, [], []
+                server.release = threading.Event()
+                server.disconnected = threading.Event()
+                thread = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': 0.02})
+                thread.start()
+                try:
+                    api = transport.NativeClient(f'http://127.0.0.1:{server.server_port}', 'fixture', '/tmp')
+                    if mode == 'confirmed_idle':
+                        api.note_dispatch('s', 'm', time.time() - transport.DISPATCH_GRACE_SECONDS - 1)
+                    started = time.monotonic()
+                    live.enforce_timeout(self.directory, api, 's')
+                    self.assertLess(time.monotonic() - started, 2)
+                    self.assertTrue(server.observed)
+                    self.assertTrue(all(auth == expected_auth for _, auth in server.observed))
+                    meta = live.read(self.directory)
+                    self.assertIsNone(meta.get('request_cancellation'))
+                    with live.locked(self.directory / 'control.lock', blocking=False):
+                        if mode == 'complete':
+                            self.assertEqual(server.aborts, [])
+                            self.assertEqual(meta['current_result']['text'], 'finished')
+                        elif mode == 'confirmed_idle':
+                            self.assertEqual(server.aborts, [])
+                            self.assertEqual(meta['current_result']['incomplete_reason'], 'dispatched_without_execution')
+                        else:
+                            self.assertEqual(len(server.aborts), 1)
+                            path, auth = server.aborts[0]
+                            self.assertTrue(path.startswith('/session/s/abort?'))
+                            self.assertEqual(auth, expected_auth)
+                            self.assertIsNone(meta.get('current_result'))
+                            if mode == 'post_ack':
+                                self.assertEqual(meta.get('pending_timeout_cancellation'),
+                                                 {'request_id': 'm', 'timeout_seconds': 2})
+                            else:
+                                self.assertIsNone(meta.get('pending_timeout_cancellation'))
+                    if mode == 'body':
+                        self.assertTrue(server.disconnected.wait(0.75))
+                finally:
+                    server.release.set()
+                    server.shutdown()
+                    thread.join()
+
     def test_timeout_revalidates_retained_provisional_idle_after_deadline(self):
         for reason in ('idle_unfinished_assistant', 'idle_unanswered_continuation'):
             with self.subTest(reason=reason):
@@ -700,7 +847,7 @@ class ReviewRegressions(unittest.TestCase):
                     'native_status': 'idle', 'incomplete_reason': reason}
                 live.update(self.directory, timeout_seconds=2, submitted_at=time.time() - 5,
                     current_result=retained, request_cancellation=None)
-                api = mock.Mock()
+                api = self.cancellation_api()
                 api.snapshot.side_effect = OSError('cannot observe resumed request')
                 api.abort.return_value = True
 
@@ -716,7 +863,7 @@ class ReviewRegressions(unittest.TestCase):
             'native_status': 'idle', 'incomplete_reason': 'idle_unfinished_assistant'}
         live.update(self.directory, timeout_seconds=2, submitted_at=time.time() - 5,
             current_result=retained)
-        api = mock.Mock()
+        api = self.cancellation_api()
         api.snapshot.return_value = {'request_id': 'm', 'status': 'running', 'native_status': 'busy'}
         api.abort.return_value = True
 
@@ -736,7 +883,7 @@ class ReviewRegressions(unittest.TestCase):
                 live.update(self.directory, timeout_seconds=60 if not expired else 2,
                     submitted_at=time.time() - (5 if expired else 0),
                     current_result=retained, request_cancellation=None)
-                api = mock.Mock()
+                api = self.cancellation_api()
 
                 live.enforce_timeout(self.directory, api, 's')
 
@@ -754,7 +901,7 @@ class ReviewRegressions(unittest.TestCase):
                 if path.name == 'control.lock':
                     live.update(self.directory, current_request_id='replacement', submitted_at=time.time())
                 yield
-        api = mock.Mock()
+        api = self.cancellation_api()
         with mock.patch.object(live, 'locked', side_effect=replacing_lock):
             live.enforce_timeout(self.directory, api, 's')
         api.abort.assert_not_called()

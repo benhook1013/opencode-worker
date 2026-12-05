@@ -114,13 +114,24 @@ def definitive_result(result):
 
 def reconcile_pending_timeout(meta, result):
     pending = meta.get('pending_timeout_cancellation')
-    if not pending or pending['request_id'] != result.get('request_id') or not definitive_result(result):
+    if (not pending or meta.get('pending_dispatch')
+            or not (pending['request_id'] == meta.get('current_request_id') == result.get('request_id'))
+            or not definitive_result(result)):
         return
     meta['pending_timeout_cancellation'] = None
     previous = meta.get('request_cancellation') or {}
-    if (result['status'] == 'interrupted' and not meta.get('pending_dispatch')
-            and previous.get('request_id') != pending['request_id']):
+    if result['status'] == 'interrupted' and previous.get('request_id') != pending['request_id']:
         meta['request_cancellation'] = pending
+
+
+def amend_retained_timeout(directory, meta):
+    # Caller holds metadata.lock. The retained text has already been written.
+    retained = meta.get('current_result') or {}
+    reconcile_pending_timeout(meta, retained)
+    amended = with_timeout_diagnostic(retained, meta)
+    if amended != retained:
+        atomic(directory / meta['latest_turn'] / 'status.json', amended)
+        meta['current_result'] = amended
 
 
 def cancel_request(directory, api, session, meta, timeout_seconds=None, *, require_interruption=False):
@@ -141,7 +152,7 @@ def cancel_request(directory, api, session, meta, timeout_seconds=None, *, requi
     if timeout_seconds is None or require_interruption:
         # An acknowledged abort can leave a queued request untouched.
         try:
-            observed = api.snapshot(session, request_id)
+            observed = api.cancellation_snapshot(session, request_id)
         except (OSError, ValueError):
             if timeout_seconds is None:
                 return
@@ -162,20 +173,13 @@ def cancel_request(directory, api, session, meta, timeout_seconds=None, *, requi
         previous = latest.get('request_cancellation') or {}
         if previous.get('request_id') != request_id:
             cancellation = {'request_id': request_id, 'timeout_seconds': timeout_seconds}
-            # An observer can retain the interruption while abort is in flight.
-            retained = latest.get('current_result') or {}
-            if provisional:
-                if latest.get('pending_dispatch'):
-                    return
+            if provisional or (timeout_seconds is not None and latest.get('pending_dispatch')):
                 latest['pending_timeout_cancellation'] = cancellation
-                reconcile_pending_timeout(latest, retained)
             else:
                 latest['request_cancellation'] = cancellation
                 latest['pending_timeout_cancellation'] = None
-            amended = with_timeout_diagnostic(retained, latest)
-            if amended != retained:
-                atomic(directory / latest['latest_turn'] / 'status.json', amended)
-                latest['current_result'] = amended
+            # An observer can retain the interruption while abort is in flight.
+            amend_retained_timeout(directory, latest)
             atomic(directory / 'metadata.json', latest)
     if interrupted is not None:
         remember(directory, interrupted)
@@ -193,7 +197,7 @@ def enforce_timeout(directory, api, session, stopping=None):
         if definitive_result(retained):
             return
         try:
-            current = api.snapshot(session, request_id)
+            current = api.cancellation_snapshot(session, request_id)
         except (OSError, ValueError):
             current = {}
         if current.get('request_id') != request_id:
@@ -682,6 +686,7 @@ def _send(directory, task, submission_id=None):
             with locked(directory / 'metadata.lock'):
                 latest = read(directory)
                 confirm_dispatch(directory, latest, message, 'native_acknowledgement')
+                amend_retained_timeout(directory, latest)
                 atomic(directory / 'metadata.json', latest)
         return {'run_id': directory.name, 'session_id': meta['session_id'], 'request_id': message, 'status': 'queued'}
 
@@ -696,6 +701,7 @@ def status(directory):
                 receipt = json.loads((directory / meta['pending_dispatch'] / 'receipt.json').read_text())
                 if receipt.get('dispatch_status') == 'confirmed' and receipt.get('request_id') == meta.get('current_request_id'):
                     meta['pending_dispatch'] = None
+                    amend_retained_timeout(directory, meta)
                     atomic(directory / 'metadata.json', meta)
     if meta.get('pending_submission') or not meta.get('current_request_id'):
         return {'run_id': directory.name, 'status': 'incomplete', 'native_status': 'unknown',
