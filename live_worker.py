@@ -22,6 +22,7 @@ import worker as batch
 from native_transport import NativeClient, live_settings, snapshot_due
 
 ROOT = Path(__file__).resolve().parent
+SHELL_PLUGIN = ROOT / 'command_environment.js'
 TERMINAL = {'complete', 'incomplete', 'failed', 'interrupted'}
 PROVISIONAL_IDLE_REASONS = {'idle_unfinished_assistant', 'idle_unanswered_continuation'}
 
@@ -320,21 +321,26 @@ def run_server(directory):
     with locked(directory / 'server.lock', blocking=False):
         meta = read(directory)
         settings = checked_settings(directory, meta)
-        env = batch.environment(directory, settings, meta.get('output_override'))
-        env.update(meta.get('command_environment', {}))
-        env['OPENCODE_SERVER_PASSWORD'] = server_password(directory)
-        env['OPENCODE_ENABLE_QUESTION_TOOL'] = 'true'
-        if meta.get('allow_commands'):
-            env['OPENCODE_PURE'] = 'false'  # Only the controlled shell.env hook in isolated config.
         stopping = threading.Event()
         process = None
         def stop(_signum, _frame):
             stopping.set()
             if process and process.poll() is None:
                 process.terminate()
-        signal.signal(signal.SIGTERM, stop)
-        signal.signal(signal.SIGINT, stop)
         try:
+            if meta.get('allow_commands'):
+                if not SHELL_PLUGIN.is_file():
+                    raise ValueError('Bundled shell environment hook is missing')
+                # Bind the installed hook after checking the persisted settings digest.
+                settings['plugin'] = [SHELL_PLUGIN.as_uri()]
+            env = batch.environment(directory, settings, meta.get('output_override'))
+            env.update(meta.get('command_environment', {}))
+            env['OPENCODE_SERVER_PASSWORD'] = server_password(directory)
+            env['OPENCODE_ENABLE_QUESTION_TOOL'] = 'true'
+            if meta.get('allow_commands'):
+                env['OPENCODE_PURE'] = 'false'  # Only the controlled shell.env hook in isolated config.
+            signal.signal(signal.SIGTERM, stop)
+            signal.signal(signal.SIGINT, stop)
             with (directory / 'native-server.log').open('ab') as log:
                 offset = log.tell()
                 process = subprocess.Popen([str(batch.BINARY), 'serve', '--hostname', '127.0.0.1', '--port', '0'],
@@ -785,7 +791,7 @@ def start(args):
             raise ValueError('Worker has retained state without metadata. Inspect it before starting work.')
     settings = batch.config(model, args.reasoning, args.allow_write, steps, key=batch.KEY, worktree=worktree, limits=limits)
     settings = live_settings(settings, allow_commands=args.allow_commands, long_context=args.long_context,
-                             shell_plugin=(ROOT / 'command_environment.js').as_uri())
+                             shell_plugin=SHELL_PLUGIN.as_uri())
     settings['agent']['worker']['prompt'] = ('Follow the explicit delegated task, applicable AGENTS.md and its closed command/validation allowlist. '
         'Read applicable nested instructions before edits. No review, CI, PR, controller, commit, push or publication authority is implied. '
         'Use questions for required clarification. Report partial effects and proof limits honestly. Tool permissions are not an OS sandbox.')
@@ -863,7 +869,7 @@ def configure_idle(directory, args):
         settings = batch.config(meta['model'], meta['reasoning'], meta['allow_write'], steps,
             key=batch.KEY, worktree=meta['worktree'], limits=limits, long_context=long_context)
         settings = live_settings(settings, allow_commands=meta.get('allow_commands', False), long_context=long_context,
-            shell_plugin=(ROOT / 'command_environment.js').as_uri())
+            shell_plugin=SHELL_PLUGIN.as_uri())
         settings['agent']['worker']['prompt'] = json.loads((directory / 'settings.json').read_text())['agent']['worker']['prompt']
         # Mark the transaction first: failure at either following write must block launch.
         update(directory, controls_pending=True)

@@ -751,32 +751,79 @@ class ReviewRegressions(unittest.TestCase):
             kill.assert_called_once_with(process.pid, signal.SIGTERM)
             process.wait.assert_called_once()
 
-    def test_local_hook_dependencies_are_prepared_offline_and_reusable(self):
-        settings = {'plugin': [(worker.ROOT / 'command_environment.js').as_uri()]}
-        with mock.patch.object(worker.subprocess, 'Popen', side_effect=AssertionError('No package install at startup')):
-            first = worker.environment(self.directory, settings)
-            second = worker.environment(self.directory, settings)
-        config = Path(first['XDG_CONFIG_HOME']) / 'opencode'
-        self.assertEqual(first, second)
-        self.assertEqual((config / 'node_modules').resolve(), (worker.ROOT / 'runtime/node_modules').resolve())
-        manifest = json.loads((config / 'package.json').read_text())
-        lock = json.loads((config / 'package-lock.json').read_text())
-        self.assertEqual(manifest['dependencies']['@opencode-ai/plugin'], worker.VERSION)
-        self.assertEqual(lock['packages']['']['dependencies'], manifest['dependencies'])
-        self.assertNotIn('HTTPS_PROXY', first)
+    def test_dependencies_are_prepared_offline_and_reusable_with_or_without_hook(self):
+        hook = (worker.ROOT / 'command_environment.js').as_uri()
+        for name, settings in (('default', {'plugin': []}), ('local-hook', {'plugin': [hook]})):
+            with self.subTest(name=name):
+                directory = self.directory / name
+                directory.mkdir(mode=0o700)
+                with mock.patch.object(worker.subprocess, 'Popen', side_effect=AssertionError('No package install at startup')):
+                    first = worker.environment(directory, settings)
+                    second = worker.environment(directory, settings)
+                config = Path(first['XDG_CONFIG_HOME']) / 'opencode'
+                modules = config / 'node_modules'
+                self.assertEqual(first, second)
+                self.assertEqual(json.loads(first['OPENCODE_CONFIG_CONTENT']), settings)
+                self.assertTrue(modules.is_symlink())
+                self.assertEqual(modules.resolve(), (worker.ROOT / 'runtime/node_modules').resolve())
+                manifest = json.loads((config / 'package.json').read_text())
+                lock = json.loads((config / 'package-lock.json').read_text())
+                self.assertEqual(manifest['dependencies']['@opencode-ai/plugin'], worker.VERSION)
+                self.assertEqual(lock['packages']['']['dependencies'], manifest['dependencies'])
+                self.assertNotIn('HTTPS_PROXY', first)
 
-    def test_local_hook_missing_dependency_fails_before_native_launch(self):
+    def test_missing_or_mismatched_dependency_fails_without_hook(self):
         with mock.patch.object(worker, 'ROOT', self.root):
             with self.assertRaisesRegex(ValueError, 'npm ci --prefix runtime'):
-                worker.environment(self.directory, {'plugin': ['file:///fixture.js']})
+                worker.environment(self.directory, {'plugin': []})
+            plugin = self.root / 'runtime/node_modules/@opencode-ai/plugin/package.json'
+            plugin.parent.mkdir(parents=True)
+            plugin.write_text(json.dumps({'version': '0.0.0'}))
+            with self.assertRaisesRegex(ValueError, 'npm ci --prefix runtime'):
+                worker.environment(self.directory, {'plugin': []})
 
-    def test_local_hook_rejects_unexpected_dependency_link(self):
-        config = self.directory / 'home/config/opencode'
-        (self.directory / 'home').mkdir(mode=0o700)
-        config.mkdir(parents=True, mode=0o700)
-        (config / 'node_modules').symlink_to(self.root)
+    def test_dependency_link_guard_applies_to_active_config(self):
+        settings = {'plugin': []}
+        env = worker.environment(self.directory, settings)
+        modules = Path(env['XDG_CONFIG_HOME']) / 'opencode/node_modules'
+        self.assertTrue(modules.is_symlink())
+        modules.unlink()
+        modules.symlink_to(self.root, target_is_directory=True)
         with self.assertRaisesRegex(ValueError, 'Unexpected plugin dependency link'):
-            worker.environment(self.directory, {'plugin': ['file:///fixture.js']})
+            worker.environment(self.directory, settings)
+
+    def test_new_runtime_prefix_uses_its_own_config_and_retains_native_paths(self):
+        home = self.directory / 'home'
+        home.mkdir(mode=0o700)
+        legacy_modules = home / 'config/opencode/node_modules'
+        (home / 'config').mkdir(mode=0o700)
+        legacy_modules.parent.mkdir(mode=0o700)
+        legacy_modules.mkdir(mode=0o700)
+        marker = legacy_modules / 'retained-install'
+        marker.write_text('retained')
+
+        settings = {'plugin': []}
+        first = worker.environment(self.directory, settings)
+        first_modules = Path(first['XDG_CONFIG_HOME']) / 'opencode/node_modules'
+        runtime = worker.ROOT / 'runtime'
+        moved_runtime = self.root / 'other-prefix/runtime'
+        for name in ('package.json', 'package-lock.json', 'node_modules/@opencode-ai/plugin/package.json'):
+            target = moved_runtime / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text((runtime / name).read_text())
+        with mock.patch.object(worker, 'ROOT', moved_runtime.parent):
+            moved = worker.environment(self.directory, settings)
+
+        self.assertNotEqual(first['XDG_CONFIG_HOME'], moved['XDG_CONFIG_HOME'])
+        moved_modules = Path(moved['XDG_CONFIG_HOME']) / 'opencode/node_modules'
+        self.assertTrue(moved_modules.is_symlink())
+        self.assertEqual(moved_modules.resolve(), moved_runtime / 'node_modules')
+        self.assertTrue(first_modules.is_symlink())
+        self.assertEqual(first_modules.resolve(), (runtime / 'node_modules').resolve())
+        self.assertFalse(legacy_modules.is_symlink())
+        self.assertEqual(marker.read_text(), 'retained')
+        for key in ('HOME', 'XDG_DATA_HOME', 'XDG_STATE_HOME', 'XDG_CACHE_HOME'):
+            self.assertEqual(first[key], moved[key])
 
     def test_shutdown_starting_is_not_reported_stopped(self):
         live.update(self.directory, server_lifecycle='starting')
@@ -795,13 +842,12 @@ class ReviewRegressions(unittest.TestCase):
         self.assertEqual(live.read(self.directory)['server_lifecycle'], 'starting')
 
     def test_quiet_owner_ticks_keep_one_subscription(self):
-        import threading
         release = threading.Event()
         stopping = threading.Event()
         api = mock.Mock()
         def events(**kwargs):
             yield {'type': 'server.connected'}
-            release.wait(2)
+            release.wait()
             yield {'type': 'session.idle'}
         api.events.side_effect = events
         stream = live.owner_events(api, stopping, interval=0.01)
@@ -809,9 +855,17 @@ class ReviewRegressions(unittest.TestCase):
             self.assertEqual(next(stream)['type'], 'server.connected')
             for _ in range(3):
                 self.assertEqual(next(stream)['type'], 'observer.tick')
-            api.events.assert_called_once_with(timeout=15)
             release.set()
-            self.assertEqual(next(stream)['type'], 'session.idle')
+            # Releasing the reader does not order it ahead of the next reconciliation tick.
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline:
+                event = next(stream)
+                if event['type'] == 'session.idle':
+                    break
+                self.assertEqual(event['type'], 'observer.tick')
+            else:
+                self.fail('The released event never reached the same subscription')
+            api.events.assert_called_once_with(timeout=15)
         finally:
             release.set()
             stream.close()

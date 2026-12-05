@@ -2,6 +2,7 @@
 import argparse
 from contextlib import contextmanager
 import fcntl
+import hashlib
 import json
 import math
 import os
@@ -9,7 +10,6 @@ from pathlib import Path
 import re
 import resource
 import signal
-import shutil
 import stat
 import subprocess
 import sys
@@ -194,29 +194,34 @@ def environment(directory, settings, max_output_tokens=None):
     # No inherited API keys, OAuth, proxy settings, telemetry, config overrides, or shell initialization.
     home = directory / 'home'
     private_dir(home)
-    if settings.get('plugin'):
-        # OpenCode installs its plugin SDK into each config directory before loading
-        # even local hooks. Seed its locked dependencies offline: sanitized workers
-        # deliberately cannot inherit package-registry credentials or proxy settings.
-        runtime = ROOT / 'runtime'
-        plugin = runtime / 'node_modules/@opencode-ai/plugin/package.json'
-        if not plugin.is_file() or json.loads(plugin.read_text()).get('version') != VERSION:
-            raise ValueError('Prepare pinned plugin dependencies: npm ci --prefix runtime')
-        config_home = home / 'config/opencode'
-        private_dir(config_home)
-        for name in ('package.json', 'package-lock.json'):
-            shutil.copyfile(runtime / name, config_home / name)
-        modules = config_home / 'node_modules'
-        expected = (runtime / 'node_modules').resolve()
-        if modules.is_symlink():
-            if modules.resolve() != expected:
-                raise ValueError('Unexpected plugin dependency link in worker config')
-        elif modules.exists():
-            raise ValueError('Unexpected plugin dependency directory in worker config')
-        else:
-            modules.symlink_to(expected, target_is_directory=True)
+    runtime = (ROOT / 'runtime').resolve()
+    plugin = runtime / 'node_modules/@opencode-ai/plugin/package.json'
+    if not plugin.is_file() or json.loads(plugin.read_text()).get('version') != VERSION:
+        raise ValueError('Prepare pinned plugin dependencies: npm ci --prefix runtime')
+    # OpenCode starts an SDK install during every config bootstrap, even in pure
+    # mode with no plugins. Its install check accepts this prepared manifest and lock.
+    config_base = home / 'config'
+    private_dir(config_base)
+    # A different launcher may supply a different dependency directory for the
+    # same saved session. Keep its generated config separate from earlier installs.
+    runtime_id = hashlib.sha256(os.fsencode(runtime)).hexdigest()
+    config_root = config_base / runtime_id
+    private_dir(config_root)
+    config_home = config_root / 'opencode'
+    private_dir(config_home)
+    modules = config_home / 'node_modules'
+    expected = (runtime / 'node_modules').resolve()
+    if modules.is_symlink():
+        if modules.resolve() != expected:
+            raise ValueError('Unexpected plugin dependency link in worker config')
+    elif modules.exists():
+        raise ValueError('Unexpected plugin dependency directory in worker config')
+    else:
+        modules.symlink_to(expected, target_is_directory=True)
+    for name in ('package.json', 'package-lock.json'):
+        durable_text(config_home / name, (runtime / name).read_text())
     env = {'HOME': str(home), 'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8', 'SHELL': '/bin/sh',
-           'XDG_CONFIG_HOME': str(home / 'config'), 'XDG_DATA_HOME': str(home / 'data'),
+           'XDG_CONFIG_HOME': str(config_root), 'XDG_DATA_HOME': str(home / 'data'),
            'XDG_STATE_HOME': str(home / 'state'), 'XDG_CACHE_HOME': str(home / 'cache'),
            'OPENCODE_CONFIG_CONTENT': json.dumps(settings),
            'GIT_CONFIG_GLOBAL': '/dev/null',
