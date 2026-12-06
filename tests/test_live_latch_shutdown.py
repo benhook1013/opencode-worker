@@ -573,9 +573,12 @@ class LiveLatchShutdownTests(unittest.TestCase):
 
     def test_shutdown_accepts_durable_exact_idle_dispatch_refusal_without_replay(self):
         idle = {'session_id': 's', 'request_id': 'staged', 'native_status': 'idle', 'status': 'queued',
-                'questions': [], 'execution_observed': False, 'current_user_request_observed': True}
+                'questions': [], 'execution_observed': False,
+                'observed_boot_id': 'boot', 'observation_started_at_ns': 25, 'observed_at_ns': 40}
         outcomes = ('refused', 'lost response', 'sync failure', 'questions', 'different request',
-                    'missing native proof', 'execution observed', 'replacement')
+                    'prepared message present', 'absence unavailable', 'contradictory observation',
+                    'execution observed', 'replacement', 'legacy visible', 'legacy missing',
+                    'overlapping activity', 'older activity')
         for index, outcome in enumerate(outcomes):
             with self.subTest(outcome=outcome):
                 directory = self.root / f'{index:032x}'
@@ -594,14 +597,25 @@ class LiveLatchShutdownTests(unittest.TestCase):
                     api.dispatch.side_effect = URLError(ConnectionRefusedError('refused on connect'))
                 api.cancellation_status.return_value = 'idle'
                 api.abort.return_value = False
+                api.message_absent.return_value = outcome != 'prepared message present'
+                if outcome == 'absence unavailable':
+                    api.message_absent.side_effect = TimeoutError('absence proof unavailable')
                 overrides = {'questions': {'questions': ['pending']},
                              'different request': {'request_id': 'different'},
-                             'missing native proof': {'current_user_request_observed': False},
+                             'contradictory observation': {'current_user_request_observed': True},
+                             'legacy visible': {'current_user_request_observed': True},
                              'execution observed': {'execution_observed': True}}
+                activity = None
+                if outcome in ('overlapping activity', 'older activity'):
+                    activity = {**idle, 'native_status': 'busy', 'status': 'running',
+                                'observation_started_at_ns': 10,
+                                'observed_at_ns': 30 if outcome == 'overlapping activity' else 20}
 
                 def snapshot(*args):
                     if outcome == 'replacement':
                         live.update(directory, owner_pid=42, native_server_pid=43)
+                    if activity is not None:
+                        live.remember(directory, activity)
                     return {**idle, **overrides.get(outcome, {})}
 
                 api.cancellation_snapshot.side_effect = snapshot
@@ -611,8 +625,11 @@ class LiveLatchShutdownTests(unittest.TestCase):
                     latest = live.read(directory)
                     self.assertTrue(latest['stop_requested'])
                     self.assertEqual(latest['pending_dispatch'], saved['pending_dispatch'])
-                    self.assertIsNone(latest['current_result'])
-                    live.update(directory, server_lifecycle='stopped', owner_pid=None, native_server_pid=None)
+                    self.assertEqual(latest['current_result'], activity)
+                    with self.assertRaises(BlockingIOError), live.locked(directory / 'metadata.lock', blocking=False):
+                        pass
+                    live.atomic(directory / 'metadata.json', {
+                        **latest, 'server_lifecycle': 'stopped', 'owner_pid': None, 'native_server_pid': None})
                     return True
 
                 stage_id = 'id-' + outcome
@@ -639,8 +656,13 @@ class LiveLatchShutdownTests(unittest.TestCase):
                     turn = directory / meta['pending_dispatch']
                     receipt = json.loads((turn / 'receipt.json').read_text())
                     self.assertEqual(receipt['dispatch_status'], 'pending')
+                    self.assertIs(receipt['dispatch_prepared_locally'], True)
                     self.assertEqual(receipt.get('dispatch_delivery'),
                                      None if outcome == 'lost response' else 'refused_before_send')
+                    if outcome.startswith('legacy'):
+                        # Restore the earlier format whose noReply step made the native request visible.
+                        receipt.pop('dispatch_prepared_locally')
+                        live.atomic(turn / 'receipt.json', receipt)
                     sync = worker.sync_directory
 
                     def check_sync(path):
@@ -649,26 +671,31 @@ class LiveLatchShutdownTests(unittest.TestCase):
                         return sync(path)
 
                     with mock.patch.object(worker, 'sync_directory', side_effect=check_sync):
-                        if outcome == 'refused':
+                        if outcome in ('refused', 'legacy visible', 'older activity'):
                             self.assertEqual(live.main(['shutdown', directory.name]), 0)
                             signalled.assert_called_once()
                         else:
                             with self.assertRaisesRegex((ValueError, OSError),
-                                    'exact terminal evidence|exact idle staged request|turn sync failed|proof changed'):
+                                    'exact terminal evidence|exact idle request|turn sync failed|proof changed'
+                                    '|prepared message is absent|absence proof unavailable'):
                                 live.main(['shutdown', directory.name])
                             signalled.assert_not_called()
                     with self.assertRaisesRegex(ValueError, 'Uncertain native dispatch'):
                         live.send(directory, 'task', stage_id)
                     self.assertEqual(live.read(directory)['pending_dispatch'], turn.name)
                     self.assertEqual(json.loads((turn / 'receipt.json').read_text()), receipt)
-                    self.assertIsNone(live.read(directory)['current_result'])
+                    self.assertEqual(live.read(directory)['current_result'], activity)
                     api.stage.assert_called_once()
                     api.dispatch.assert_called_once()
                     if outcome == 'lost response':
                         api.abort.assert_called_once_with('s')
                     else:
                         api.abort.assert_not_called()
-                    if outcome not in ('refused', 'lost response'):
+                    if outcome == 'lost response' or outcome.startswith('legacy'):
+                        api.message_absent.assert_not_called()
+                    else:
+                        api.message_absent.assert_called_once_with('s', 'staged')
+                    if outcome not in ('refused', 'lost response', 'legacy visible', 'older activity'):
                         self.assertFalse(live.read(directory)['stop_requested'])
 
     def test_orphan_shutdown_rechecks_exact_backend_and_owner_under_receipt_lock(self):
@@ -694,6 +721,33 @@ class LiveLatchShutdownTests(unittest.TestCase):
                     live.main(['shutdown', self.directory.name, '--orphan'])
                 signal.assert_not_called()
                 self.assertIsNone(live.read(self.directory).get('current_result'))
+
+    def test_orphan_shutdown_rejects_activity_overlapping_the_idle_read(self):
+        idle = {'session_id': 's', 'request_id': 'm', 'status': 'incomplete', 'native_status': 'idle',
+                'incomplete_reason': 'idle_unfinished_assistant', 'text': 'partial',
+                'observed_boot_id': 'boot', 'observation_started_at_ns': 25, 'observed_at_ns': 40}
+        for intersects in (True, False):
+            with self.subTest(intersects=intersects):
+                active = {**idle, 'status': 'running', 'native_status': 'busy',
+                          'observation_started_at_ns': 10, 'observed_at_ns': 30 if intersects else 20}
+                live.update(self.directory, current_result=active, server_lifecycle='running',
+                            owner_pid=12, owner_start_ticks='100', owner_pgid=12,
+                            native_server_pid=13, native_server_start_ticks='101', native_server_pgid=13)
+                api = mock.Mock()
+                api.cancellation_snapshot.return_value = idle
+                with (mock.patch.object(live, 'client', return_value=api),
+                      mock.patch.object(live, 'recorded_process_exited', return_value=True),
+                      mock.patch.object(live, 'native_process_exited', return_value=True),
+                      mock.patch.object(live, 'signal_owned', return_value=True) as signal,
+                      contextlib.redirect_stdout(io.StringIO())):
+                    if intersects:
+                        with self.assertRaisesRegex(ValueError, 'activity was retained during or after'):
+                            live.main(['shutdown', self.directory.name, '--orphan'])
+                        signal.assert_not_called()
+                    else:
+                        self.assertEqual(live.main(['shutdown', self.directory.name, '--orphan']), 0)
+                        signal.assert_called_once()
+                self.assertEqual(live.read(self.directory)['current_result'], active if intersects else idle)
 
 
 if __name__ == '__main__':

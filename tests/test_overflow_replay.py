@@ -46,14 +46,44 @@ class OverflowReplayTests(unittest.TestCase):
         messages = self.messages() + [user('f', [{'type': 'text', 'text': 'Original task'}]), assistant('g', 'f')]
         self.assertEqual([m['info']['id'] for m in transport.request_assistants(messages, 'a')], ['e'])
 
-    def test_staged_payload_preserves_native_ids_and_marks_request(self):
+    def test_local_stage_reserves_native_compatible_ids_without_a_request(self):
         client = transport.NativeClient('http://127.0.0.1:1', 'fixture', '/fixture')
-        receipt = user('a', [{'id': 'part-one', 'type': 'text', 'text': 'Task'}])
-        with patch.object(client, 'request', return_value=receipt):
-            request_id, payload = client.stage('session', 'Task', 'openai/model', 'high')
-        self.assertEqual(request_id, 'a')
-        self.assertEqual(payload['parts'][0]['id'], 'part-one')
-        self.assertEqual(payload['parts'][0]['metadata'][transport.REQUEST_MARKER], 'a')
+        rollover = (1 << 36) * 1_000_000
+        with patch.object(client, 'request') as request, \
+                patch.object(transport.time, 'time_ns', side_effect=[rollover - 1, rollover - 1, rollover, rollover]):
+            before, before_payload = client.stage('session', 'Task', 'openai/model', 'high')
+            after, after_payload = client.stage('session', 'Task', 'openai/model', 'high')
+        request.assert_not_called()
+        for message, payload, timestamp in ((before, before_payload, 'fffffffff000'), (after, after_payload, '000000000000')):
+            self.assertRegex(message, f'^msg_{timestamp}[0-9A-Za-z]{{14}}$')
+            part = payload['parts'][0]
+            self.assertRegex(part['id'], f'^prt_{timestamp}[0-9A-Za-z]{{14}}$')
+            self.assertEqual(part['metadata'][transport.REQUEST_MARKER], message)
+
+    def test_delayed_reservation_does_not_adopt_prior_native_compaction(self):
+        messages = self.messages(overflow=False)
+        messages[3]['parts'] = [{'type': 'text', 'synthetic': True,
+                                 'metadata': {'compaction_continue': True}}]
+        messages.append(user('ab', [{'type': 'text', 'text': 'Distinct follow-up'}]))
+        for created, message in enumerate(messages, start=1):
+            message['info'].setdefault('time', {})['created'] = created
+
+        self.assertEqual([m['info']['id'] for m in transport.request_assistants(messages, 'a')], ['e'])
+        client = transport.NativeClient('http://127.0.0.1:1', 'fixture', '/fixture')
+        with patch.object(client, 'messages_since', return_value=messages), \
+                patch.object(client, 'request', side_effect=lambda _method, path: [] if path == '/question' else {}):
+            result = client.snapshot('session', 'ab')
+            self.assertTrue(result['current_user_request_observed'])
+            self.assertFalse(result['execution_observed'])
+            self.assertEqual(result['status'], 'queued')
+
+            for identifier, created, text in (('z', 7, 'Earlier answer'), ('0', 8, 'Newest answer')):
+                message = assistant(identifier, 'ab')
+                message['info']['time']['created'] = created
+                message['parts'][0]['text'] = text
+                messages.append(message)
+            result = client.snapshot('session', 'ab')
+            self.assertEqual((result['status'], result['text']), ('complete', 'Newest answer'))
 
     def test_idle_snapshot_returns_recovered_answer_and_clock_epoch(self):
         client = transport.NativeClient('http://127.0.0.1:1', 'fixture', '/fixture')

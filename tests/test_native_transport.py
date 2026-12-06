@@ -3,6 +3,7 @@ import importlib.util
 import http.client
 import argparse
 import contextlib
+import hashlib
 import io
 import json
 import multiprocessing
@@ -164,7 +165,15 @@ class NativeServerTests(unittest.TestCase):
         self.assertTrue(self.client.request('GET', '/global/health')['healthy'])
         config = self.client.request('GET', '/config')
         self.assertEqual(config['compaction']['reserved'], 800000)
-        first = self.send()
+        # Reserve the follow-up before the first request to exercise native
+        # creation order when the follow-up's ID sorts earlier.
+        with mock.patch.object(transport.time, 'time_ns', return_value=0):
+            second, payload = self.client.stage(
+                self.session, 'Explicit follow-up', 'openai/gpt-6-luna', 'high')
+        self.assertTrue(self.client.message_absent(self.session, second))
+        with mock.patch.object(transport.time, 'time_ns', return_value=1_000_000):
+            first = self.send()
+        self.assertLess(second, first)
         result = self.client.wait(self.session, first, timeout=15)
         self.assertEqual(result['status'], 'complete', result)
         self.assertEqual(result['text'], 'Fixture done')
@@ -173,9 +182,27 @@ class NativeServerTests(unittest.TestCase):
         self.assertEqual(sum(m['info']['id'] == first for m in messages), 1)
         staged = next(m for m in messages if m['info']['id'] == first)
         self.assertEqual([p['text'] for p in staged['parts'] if p.get('type') == 'text'], ['Fixture task'])
-        second = self.send('Explicit follow-up')
-        self.assertNotEqual(first, second)
-        self.assertEqual(self.client.wait(self.session, second, timeout=15)['status'], 'complete')
+        self.assertTrue(self.client.message_absent(self.session, second))
+        self.assertEqual(len(self.provider.requests), 1)
+        self.client.dispatch(self.session, second, payload)
+        result = self.client.wait(self.session, second, timeout=15)
+        self.assertEqual((result['request_id'], result['status']), (second, 'complete'), result)
+        self.assertFalse(self.client.message_absent(self.session, second))
+        messages = self.client.request('GET', f'/session/{self.session}/message')
+        self.assertEqual(sum(m['info']['id'] == second for m in messages), 1)
+        followup = next(m for m in messages if m['info']['id'] == second)
+        text_parts = [(p['id'], p['text'], p['metadata'][transport.REQUEST_MARKER])
+                      for p in followup['parts'] if p.get('type') == 'text']
+        self.assertEqual(text_parts, [(payload['parts'][0]['id'], 'Explicit follow-up', second)])
+        self.assertEqual(len(self.provider.requests), 2)
+
+    def test_native_message_absence_requires_known_session_and_authentication(self):
+        message, _ = self.client.stage(self.session, 'Fixture task', 'openai/gpt-6-luna', 'high')
+        with self.assertRaises(ConnectionError):
+            self.client.message_absent(self.session + 'missing', message)
+        unauthenticated = transport.NativeClient(self.client.url, 'wrong-fixture-password', self.project)
+        with self.assertRaises(ConnectionError):
+            unauthenticated.message_absent(self.session, message)
 
     def test_native_delayed_provider_headers_and_output_survive_dispatch_grace(self):
         """Real pinned native execution remains live through >10s of provider silence, without clock mocks."""
@@ -352,9 +379,12 @@ class NativeServerTests(unittest.TestCase):
                     self.assertEqual(len(self.provider.requests), 0)
                 self.assertEqual(dispatch.call_count, 1)
                 messages = self.client.request('GET', f'/session/{self.session}/message')
-                self.assertEqual(sum(m['info']['id'] == message for m in messages), 1)
-                user = next(m for m in messages if m['info']['id'] == message)
-                self.assertEqual([p.get('text') for p in user['parts'] if p.get('type') == 'text'], [task.read_text()])
+                self.assertEqual(sum(m['info']['id'] == message for m in messages), int(accepted))
+                if accepted:
+                    user = next(m for m in messages if m['info']['id'] == message)
+                    self.assertEqual([p.get('text') for p in user['parts'] if p.get('type') == 'text'], [task.read_text()])
+                else:
+                    self.assertTrue(self.client.message_absent(self.session, message))
                 self.assertEqual(len(list(directory.glob('turn-*'))), 1)
 
     def test_dispatch_failure_before_acceptance_is_inspectable_and_never_redispatched(self):
@@ -1054,7 +1084,7 @@ class LiveBoundaryTests(unittest.TestCase):
                 live.configure_idle(self.directory, args)
             api.snapshot.assert_not_called()
 
-    def test_retry_start_without_request_reaches_idempotent_send_and_uncertain_guard(self):
+    def test_start_retries_failed_local_preparation_without_replay(self):
         task = self.root / 'initial.txt'
         task.write_text('Fixture initial task')
         key = self.root / 'dummy-key'
@@ -1063,21 +1093,39 @@ class LiveBoundaryTests(unittest.TestCase):
         args = argparse.Namespace(task_file=str(task), worktree=str(self.project), model='openai/gpt-6-luna', reasoning='high',
             allow_write=False, allow_commands=False, long_context=False, max_steps=None, max_output_tokens=None,
             context_window=None, model_output_limit=None, timeout=None, worker_id='d' * 32, submission_id='initial')
-        with mock.patch.object(live.batch, 'KEY', key):
-            with mock.patch.object(live, 'send', side_effect=OSError('fixture startup failure')):
-                with self.assertRaises(OSError): live.start(args)
-            with mock.patch.object(live, 'send', return_value={'request_id': 'native-accepted'}) as send:
-                self.assertEqual(live.start(args)['request_id'], 'native-accepted')
-                send.assert_called_once()
-            directory = self.root / args.worker_id
-            live.update(directory, session_id='native-fixture-session')
-            api = mock.Mock()
-            api.stage.side_effect = OSError('fixture lost stage')
-            with mock.patch.object(live, 'ensure_server'), mock.patch.object(live, 'client', return_value=api):
-                with self.assertRaisesRegex(ValueError, 'uncertain'): live.start(args)
-                with self.assertRaisesRegex(ValueError, 'uncertain'): live.start(args)
-                self.assertEqual(api.stage.call_count, 1)
-                api.dispatch.assert_not_called()
+        directory = self.root / args.worker_id
+        session = 'native-fixture-session'
+        api = transport.NativeClient('http://127.0.0.1:1', 'fixture-only', self.project)
+
+        def ensure(worker_directory):
+            live.update(worker_directory, session_id=session, server_lifecycle='running')
+
+        with (mock.patch.object(live.batch, 'KEY', key),
+              mock.patch.object(live, 'ensure_server', side_effect=ensure),
+              mock.patch.object(live, 'client', return_value=api),
+              mock.patch.object(api, 'request', return_value=None) as request):
+            with mock.patch.object(transport.secrets, 'choice', side_effect=OSError('fixture ID reservation failure')):
+                with self.assertRaisesRegex(OSError, 'ID reservation failure'):
+                    live.start(args)
+            request.assert_not_called()
+            metadata = live.read(directory)
+            self.assertEqual(metadata['initial_submission_id'], 'initial')
+            for field in ('current_request_id', 'pending_submission', 'pending_dispatch'):
+                self.assertIsNone(metadata.get(field))
+            self.assertEqual(live.status(directory)['failure_reason'], 'no_accepted_request')
+            self.assertEqual(list(directory.glob('turn-*/receipt.json')), [])
+
+            accepted = live.start(args)
+            args.submission_id = None
+            duplicate = live.start(args)
+            self.assertTrue(duplicate['already_submitted'])
+            self.assertEqual(duplicate['submission_id'], 'initial')
+            self.assertEqual(duplicate['request_id'], accepted['request_id'])
+            request.assert_called_once()
+            method, path, payload = request.call_args.args
+            self.assertEqual((method, path), ('POST', f'/session/{session}/prompt_async'))
+            self.assertEqual(payload['messageID'], accepted['request_id'])
+            self.assertEqual(len(list(directory.glob('turn-*/receipt.json'))), 1)
 
     def test_existing_managed_worker_protected_scope_rejects_before_launch(self):
         live.update(self.directory, worktree=str(self.root))
@@ -1118,19 +1166,25 @@ class LiveBoundaryTests(unittest.TestCase):
                 live.reply(self.directory, 'native-fixture-question', [['Proceed']])
             client.assert_not_called()
 
-    def test_uncertain_staging_has_durable_intent_and_never_replays(self):
-        api = mock.Mock()
-        api.stage.side_effect = OSError('fixture lost stage response')
-        with mock.patch.object(live, 'ensure_server'), mock.patch.object(live, 'client', return_value=api):
-            with self.assertRaisesRegex(ValueError, 'uncertain'):
-                live.send(self.directory, 'Fixture exact task', 'stable-submission')
-            pending = list(self.directory.glob('turn-*/receipt.json'))
-            self.assertEqual(len(pending), 1)
-            self.assertEqual(json.loads(pending[0].read_text())['stage_status'], 'pending')
-            with self.assertRaisesRegex(ValueError, 'uncertain'):
-                live.send(self.directory, 'Fixture exact task', 'stable-submission')
-            self.assertEqual(api.stage.call_count, 1)
-            api.dispatch.assert_not_called()
+    def test_legacy_uncertain_staging_is_inspectable_and_never_replayed(self):
+        task = 'Fixture exact task'
+        turn = self.directory / 'turn-legacy-pending'
+        turn.mkdir(mode=0o700)
+        (turn / 'task.txt').write_text(task)
+        receipt = {'submission_id': 'stable-submission', 'task_sha256': hashlib.sha256(task.encode()).hexdigest(),
+                   'stage_status': 'pending', 'session_id': live.read(self.directory)['session_id']}
+        live.atomic(turn / 'receipt.json', receipt)
+        live.update(self.directory, pending_submission=turn.name)
+        with mock.patch.object(live, 'ensure_server') as launch, mock.patch.object(live, 'client') as client:
+            result = live.status(self.directory)
+            self.assertEqual(result['failure_reason'], 'pending_submission')
+            self.assertEqual(result['pending_submission'], turn.name)
+            for submission_id in ('stable-submission', 'new-submission'):
+                with self.assertRaisesRegex(ValueError, '(?i)uncertain'):
+                    live.send(self.directory, task, submission_id)
+            launch.assert_not_called()
+            client.assert_not_called()
+        self.assertEqual(json.loads((turn / 'receipt.json').read_text()), receipt)
 
     def test_start_identity_includes_resolved_worktree_and_permissions(self):
         first, second = self.root / 'first', self.root / 'second'

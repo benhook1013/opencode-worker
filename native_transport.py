@@ -4,6 +4,7 @@ import hashlib
 import http.client
 import json
 from pathlib import Path
+import secrets
 import socket
 import subprocess
 import sys
@@ -15,6 +16,7 @@ import urllib.request
 DISPATCH_GRACE_SECONDS = 10
 CANCELLATION_SNAPSHOT_SECONDS = 1
 REQUEST_MARKER = 'opencode_worker_request_id'
+ID_ALPHABET = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz'
 
 
 def boot_id():
@@ -37,9 +39,28 @@ def snapshot_due(event, last_snapshot):
             or kind.startswith('question.') or time.monotonic() - last_snapshot >= 1)
 
 
+def native_id(prefix):
+    # OpenCode 1.19.5 encodes milliseconds and an in-process counter in six
+    # bytes. Use the millisecond prefix and an independent random suffix.
+    timestamp = (time.time_ns() // 1_000_000 * 0x1000) & 0xffffffffffff
+    suffix = ''.join(secrets.choice(ID_ALPHABET) for _ in range(14))
+    return f'{prefix}_{timestamp:012x}{suffix}'
+
+
+def ordered_messages(messages):
+    # A locally reserved ID can predate the native insertion of its message.
+    # OpenCode compares creation times first and uses IDs for ties.
+    if all(isinstance((message['info'].get('time') or {}).get('created'), (int, float)) for message in messages):
+        return sorted(messages, key=lambda message: (message['info']['time']['created'], message['info']['id']))
+    return sorted(messages, key=lambda message: message['info']['id'])
+
+
 def request_history(messages, message_id):
     """Follow only pinned native auto-compaction markers until the next explicit turn."""
-    ordered = sorted(messages, key=lambda message: message['info']['id'])
+    return _request_history(ordered_messages(list(messages)), message_id)
+
+
+def _request_history(ordered, message_id):
     start = next((index for index, message in enumerate(ordered) if message['info']['id'] == message_id), None)
     if start is None:
         return [], None  # No ancestry proof: never borrow an arbitrary later assistant answer.
@@ -158,18 +179,15 @@ class NativeClient:
         return self.request('POST', '/session', {'title': title})['id']
 
     def stage(self, session_id, task, model, reasoning):
+        """Reserve prompt IDs locally before the task enters native history."""
         provider, model_id = model.split('/', 1)
+        message_id = native_id('msg')
         payload = {'agent': 'worker', 'model': {'providerID': provider, 'modelID': model_id},
-                   'variant': reasoning, 'parts': [{'type': 'text', 'text': task}]}
-        # Obtain the native ID without generating an ID or starting provider work.
-        receipt = self.request('POST', f'/session/{session_id}/message', {**payload, 'noReply': True})
-        payload['parts'] = [{'id': p['id'], 'type': 'text', 'text': p['text'],
-                             'metadata': {**(p.get('metadata') or {}), REQUEST_MARKER: receipt['info']['id']}}
-                            for p in receipt['parts'] if p.get('type') == 'text']
-        return receipt['info']['id'], payload
+                   'variant': reasoning, 'parts': [{'id': native_id('prt'), 'type': 'text', 'text': task,
+                                                    'metadata': {REQUEST_MARKER: message_id}}]}
+        return message_id, payload
 
     def dispatch(self, session_id, message_id, payload):
-        # The same native message ID is updated, not appended as a second user task.
         result = self.request('POST', f'/session/{session_id}/prompt_async', {**payload, 'messageID': message_id})
         self.note_dispatch(session_id, message_id, time.time())
         return result
@@ -209,6 +227,23 @@ class NativeClient:
         if status != 'idle':
             self._invalidate_session_idle_evidence(session_id)
         return status
+
+    def message_absent(self, session_id, message_id):
+        """Verify an exact native message is absent from an authenticated session."""
+        return self._cancellation_observation('message_absent', session_id, message_id=message_id)['result']
+
+    def _message_absent(self, session_id, message_id):
+        session_path = '/session/' + urllib.parse.quote(session_id, safe='')
+        try:
+            self.request('GET', session_path + '/message/' + urllib.parse.quote(message_id, safe=''))
+        except urllib.error.HTTPError as error:
+            if error.code != 404:
+                raise
+        else:
+            return False
+        if self.request('GET', session_path)['id'] != session_id:
+            raise ValueError('Native session identity does not match the message lookup')
+        return True
 
     def _invalidate_session_idle_evidence(self, session_id):
         # A status poll identifies only the session. Drop intervals that cannot
@@ -280,13 +315,14 @@ class NativeClient:
         if questions or native != 'idle':
             self.idle_unfinished.pop((session_id, message_id), None)
         observed_at_ns = time.monotonic_ns()
-        candidates, last_user = request_history(messages, message_id)
+        ordered = ordered_messages(messages)
+        candidates, last_user = _request_history(ordered, message_id)
         result = {'session_id': session_id, 'request_id': message_id, 'status': 'running' if native != 'idle' else 'queued',
                   'native_status': native, 'text': '', 'questions': questions,
                   'observation_started_at_ns': started_at_ns, 'observed_at_ns': observed_at_ns, 'observed_boot_id': boot_id(),
                   'execution_observed': bool(candidates)}
-        newest_user = max((message['info']['id'] for message in messages
-                           if message['info'].get('role') == 'user'), default=None)
+        newest_user = next((message['info']['id'] for message in reversed(ordered)
+                            if message['info'].get('role') == 'user'), None)
         if newest_user is not None and newest_user == message_id:
             result['current_user_request_observed'] = True
         if questions:
@@ -301,7 +337,7 @@ class NativeClient:
                         result['error'] = error
                         result['error_attribution'] = 'explicit_message_id'
             return result  # Staging/initial idle without acknowledgement is never completion.
-        latest = max(candidates, key=lambda item: item['info']['id'])
+        latest = candidates[-1]
         info, parts = latest['info'], latest['parts']
         if (info.get('parentID') != last_user and info.get('finish') == 'stop'
                 and not info.get('error') and not info.get('summary')):
@@ -482,6 +518,9 @@ def _cancellation_observation_child():
     if payload['operation'] == 'status':
         status = api.request('GET', '/session/status').get(session, {'type': 'idle'})['type']
         json.dump({'result': status}, sys.stdout)
+        return
+    if payload['operation'] == 'message_absent':
+        json.dump({'result': api._message_absent(session, payload['message_id'])}, sys.stdout)
         return
     if payload['operation'] != 'snapshot':
         raise ValueError('Unsupported cancellation observation')
