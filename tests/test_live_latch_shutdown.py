@@ -458,6 +458,62 @@ class LiveLatchShutdownTests(unittest.TestCase):
                 self.assertEqual(latest['server_lifecycle'], 'stopped' if outcome == 'success' else 'running')
                 self.assertEqual((self.turn / 'result.txt').read_text(), 'retained')
 
+    def test_orphan_shutdown_keeps_useful_partial_or_preserves_stronger_terminal_result(self):
+        partial = {'session_id': 's', 'request_id': 'm', 'status': 'incomplete',
+                   'native_status': 'idle', 'incomplete_reason': 'idle_unfinished_assistant',
+                   'execution_observed': True, 'text': 'fresh partial'}
+        pending = {'request_id': 'm', 'timeout_seconds': 2}
+        for outcome, prior in (
+                ('capture', {'status': 'running', 'text': 'old partial'}),
+                ('preserve', {'status': 'complete', 'text': 'finished'}),
+                ('projection failure', {'status': 'incomplete', 'text': 'old partial',
+                                        'incomplete_reason': 'idle_unfinished_assistant'}),
+                ('metadata failure', {'status': 'running', 'text': 'old partial'})):
+            with self.subTest(outcome=outcome):
+                prior = {'session_id': 's', 'request_id': 'm', **prior}
+                live.update(self.directory, server_lifecycle='running', pending_timeout_cancellation=pending,
+                            current_result=prior, owner_pid=12, owner_start_ticks='100',
+                            owner_pgid=12, native_server_pid=13, native_server_start_ticks='101', native_server_pgid=13)
+                api = mock.Mock()
+                api.cancellation_snapshot.return_value = partial
+                expected = prior if outcome in ('preserve', 'metadata failure') else partial
+                atomic = live.atomic
+
+                def save(path, value):
+                    if outcome == 'metadata failure' and path.name == 'metadata.json' and value.get('current_result') == partial:
+                        raise OSError('metadata unavailable')
+                    if outcome == 'projection failure' and path.name == 'status.json':
+                        raise OSError('status unavailable')
+                    atomic(path, value)
+
+                def signal_backend(saved, kind, sig):
+                    self.assertEqual(kind, 'native_server')
+                    meta = live.read(self.directory)
+                    self.assertEqual(meta['current_result'], expected)
+                    self.assertEqual(meta['pending_timeout_cancellation'], pending)
+                    self.assertIsNone(meta.get('request_cancellation'))
+                    return True
+
+                with (mock.patch.object(live, 'client', return_value=api),
+                      mock.patch.object(live, 'recorded_process_exited', return_value=True),
+                      mock.patch.object(live, 'native_process_exited', return_value=True),
+                      mock.patch.object(live, 'signal_owned', side_effect=signal_backend) as signalled,
+                      mock.patch.object(live, 'atomic', side_effect=save),
+                      contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as stderr):
+                    if outcome == 'metadata failure':
+                        with self.assertRaisesRegex(ValueError, 'Could not durably retain the orphan result'):
+                            live.main(['shutdown', self.directory.name, '--orphan'])
+                        signalled.assert_not_called()
+                    else:
+                        self.assertEqual(live.main(['shutdown', self.directory.name, '--orphan']), 0)
+                        signalled.assert_called_once()
+                self.assertEqual(live.read(self.directory)['current_result'], expected)
+                api.abort.assert_not_called()
+                if outcome == 'projection failure':
+                    self.assertIn('status unavailable', stderr.getvalue())
+                    self.assertEqual(live.status(self.directory)['text'], 'fresh partial')
+                    self.assertEqual(json.loads((self.turn / 'status.json').read_text()), partial)
+
 
 if __name__ == '__main__':
     unittest.main()

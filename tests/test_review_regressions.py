@@ -11,6 +11,7 @@ import threading
 import time
 import unittest
 from unittest import mock
+from urllib.error import URLError
 import cli_router
 import install
 import live_worker as live
@@ -164,6 +165,58 @@ class ReviewRegressions(unittest.TestCase):
         self.assertEqual(result['pricing_warning'], 'fixture warning')
         live.update(self.directory, current_request_id='next')
         self.assertEqual(live.wait_result(self.directory, stale, 'm')['status'], 'superseded')
+
+    def test_wait_releases_control_while_owner_settles_receipt_or_cursor_advances(self):
+        interrupted = {'session_id': 's', 'request_id': 'm', 'status': 'interrupted',
+                       'native_status': 'idle', 'text': 'native partial', 'error': 'native interruption'}
+        claim = live.TimeoutReceiptRetry(self.directory)
+        claim.prepare()
+        for outcome in ('timeout', 'superseded', 'owner exit', 'grace expires'):
+            with self.subTest(outcome=outcome):
+                live.update(self.directory, current_request_id='m', request_cancellation=None, current_result=None)
+                elapsed = 0
+
+                def owner_step(seconds):
+                    nonlocal elapsed
+                    elapsed += seconds
+                    if outcome == 'grace expires':
+                        return
+                    with live.locked(self.directory / 'control.lock', blocking=False):
+                        if outcome == 'timeout':
+                            live.update(self.directory, request_cancellation={'request_id': 'm', 'timeout_seconds': 2})
+                            live.remember(self.directory, interrupted, report_projection_failure=True)
+                        claim.close()
+                        if outcome == 'superseded':
+                            live.update(self.directory, current_request_id='next', latest_turn='turn-next')
+
+                with claim.attempt(), mock.patch.object(live.time, 'monotonic', side_effect=lambda: elapsed), \
+                        mock.patch.object(live.time, 'sleep', side_effect=owner_step) as sleep:
+                    result = live.wait_result(self.directory, interrupted, 'm')
+                sleep.assert_called()
+                if outcome == 'superseded':
+                    self.assertEqual(result['status'], 'superseded')
+                    self.assertEqual(result['next_request_id'], 'next')
+                else:
+                    self.assertEqual(result['status'], 'interrupted')
+                    self.assertEqual(result['text'], 'native partial')
+                    self.assertEqual(result['error'], 'native interruption')
+                    if outcome == 'timeout':
+                        self.assertEqual(result['reason'], 'timeout')
+                        self.assertNotIn('timeout_attribution_unresolved', result)
+                    else:
+                        self.assertNotIn('reason', result)
+                        self.assertTrue(result['timeout_attribution_unresolved'])
+                if outcome == 'grace expires':
+                    self.assertEqual(elapsed, live.WAIT_TIMEOUT_RECEIPT_SECONDS)
+                live.update(self.directory, latest_turn=self.turn.name)
+
+        with mock.patch.object(live.time, 'sleep') as sleep:
+            self.assertEqual(live.wait_result(self.directory, interrupted, 'm')['status'], 'interrupted')
+        sleep.assert_not_called()
+        live.update(self.directory, request_cancellation={'request_id': 'm', 'timeout_seconds': 2})
+        with claim.attempt(), mock.patch.object(live.time, 'sleep') as sleep:
+            self.assertEqual(live.wait_result(self.directory, interrupted, 'm')['reason'], 'timeout')
+        sleep.assert_not_called()
 
     def test_controls_do_not_stop_queued_idle_request(self):
         from argparse import Namespace
@@ -1139,6 +1192,23 @@ class ReviewRegressions(unittest.TestCase):
                 self.assertEqual(meta['current_result'], expected)
                 self.assertEqual(json.loads((self.turn / 'status.json').read_text()), expected)
                 self.assertEqual((self.turn / 'result.txt').read_text(), interrupted['text'])
+
+    def test_visible_dispatch_confirmation_requires_turn_sync_before_recovery(self):
+        pending = {'request_id': 'm', 'timeout_seconds': 2}
+        interrupted = {'request_id': 'm', 'status': 'interrupted', 'text': 'partial'}
+        live.update(self.directory, pending_dispatch=self.turn.name, server_lifecycle='stopped',
+                    pending_timeout_cancellation=pending, current_result=interrupted)
+        live.atomic(self.turn / 'receipt.json', {'request_id': 'm', 'dispatch_status': 'confirmed'})
+        with (mock.patch.object(worker, 'sync_directory', side_effect=OSError('turn sync unavailable')) as sync,
+              self.assertRaisesRegex(OSError, 'turn sync unavailable')):
+            live.status(self.directory)
+        sync.assert_called_once_with(self.turn)
+        meta = live.read(self.directory)
+        self.assertEqual(meta['pending_dispatch'], self.turn.name)
+        self.assertEqual(meta['pending_timeout_cancellation'], pending)
+        self.assertEqual(meta['current_result'], interrupted)
+        self.assertEqual(live.status(self.directory)['reason'], 'timeout')
+        self.assertIsNone(live.read(self.directory)['pending_dispatch'])
 
     def test_explicit_abort_disqualifies_unresolved_queued_timeout(self):
         queued = {'request_id': 'm', 'status': 'queued', 'native_status': 'idle'}
@@ -2229,6 +2299,46 @@ class ReviewRegressions(unittest.TestCase):
         self.assertIsNone(live.read(self.directory)['manual_abort_uncertain'])
         self.assertIsNone(live.read(self.directory).get('request_cancellation'))
 
+    def test_manual_abort_refusal_clears_only_uncertainty_created_for_its_own_attempt(self):
+        refusal = ConnectionRefusedError('connect refused')
+        for error, prior, expected in (
+                (refusal, None, None),
+                (URLError(refusal), None, None),
+                (refusal, 'm', 'm'),
+                (URLError(ConnectionResetError('lost reply')), None, 'm'),
+                (TimeoutError('lost reply'), None, 'm')):
+            with self.subTest(error=error, prior=prior):
+                live.update(self.directory, timeout_seconds=2, manual_abort_uncertain=prior)
+                api = mock.Mock()
+                api.abort.side_effect = error
+                with live.locked(self.directory / 'control.lock'), self.assertRaises(OSError) as raised:
+                    live.cancel_request(self.directory, api, 's', live.read(self.directory))
+                self.assertIs(raised.exception, error)
+                self.assertEqual(live.read(self.directory)['manual_abort_uncertain'], expected)
+                api.abort.assert_called_once_with('s')
+                api.cancellation_snapshot.assert_not_called()
+
+    def test_manual_abort_refusal_keeps_uncertainty_if_clear_was_not_durable(self):
+        live.update(self.directory, timeout_seconds=2)
+        api = mock.Mock()
+        refusal = ConnectionRefusedError('connect refused')
+        api.abort.side_effect = refusal
+        atomic = live.atomic
+
+        def fail_after_clear(path, meta):
+            atomic(path, meta)
+            if not meta.get('manual_abort_uncertain'):
+                raise OSError('clear directory sync failed')
+
+        with (live.locked(self.directory / 'control.lock'),
+              mock.patch.object(live, 'atomic', side_effect=fail_after_clear),
+              contextlib.redirect_stderr(io.StringIO()) as stderr,
+              self.assertRaises(ConnectionRefusedError) as raised):
+            live.cancel_request(self.directory, api, 's', live.read(self.directory))
+        self.assertIs(raised.exception, refusal)
+        self.assertIn('clear directory sync failed', stderr.getvalue())
+        self.assertEqual(live.read(self.directory)['manual_abort_uncertain'], 'm')
+
     def test_manual_abort_does_not_clear_observed_timeout_when_authoritative_retention_fails(self):
         pending = {'request_id': 'm', 'timeout_seconds': 2}
         prior = {'request_id': 'm', 'status': 'running'}
@@ -2291,6 +2401,28 @@ class ReviewRegressions(unittest.TestCase):
             self.assertEqual((self.turn / 'result.txt').read_text(), result['text'])
             self.assertEqual(live.send(self.directory, 'new task', 'new')['request_id'], 'next')
         api.dispatch.assert_called_once_with('s', 'next', {})
+
+    def test_distinct_send_requires_repair_of_retained_provisional_partial_text(self):
+        partial = {'request_id': 'm', 'session_id': 's', 'status': 'incomplete', 'native_status': 'idle',
+                   'incomplete_reason': 'idle_unfinished_assistant', 'text': 'orphan partial'}
+        api = mock.Mock()
+        api.snapshot.return_value = {**partial, 'text': ''}
+        api.stage.return_value = ('next', {})
+        with (mock.patch.object(worker, 'STATE', self.root), mock.patch.object(live, 'ensure_server'),
+              mock.patch.object(live, 'client', return_value=api), contextlib.redirect_stderr(io.StringIO())):
+            with worker.credit_lock():
+                worker.credit_save(False, None)
+            with mock.patch.object(worker, 'durable_text', side_effect=OSError('text projection failed')):
+                live.retain_orphan_result(self.directory, live.read(self.directory), partial)
+                self.assertEqual(live.read(self.directory)['current_result'], partial)
+                with self.assertRaisesRegex(ValueError, 'Could not retain incomplete result.*no task was staged'):
+                    live.send(self.directory, 'new task', 'new')
+                api.stage.assert_not_called()
+                api.snapshot.assert_not_called()
+            self.assertEqual(live.send(self.directory, 'new task', 'new')['request_id'], 'next')
+        api.dispatch.assert_called_once_with('s', 'next', {})
+        self.assertEqual((self.turn / 'result.txt').read_text(), partial['text'])
+        self.assertEqual(json.loads((self.turn / 'status.json').read_text()), partial)
 
     def test_explicit_abort_requires_durable_settlement_of_competing_timeout(self):
         pending = {'request_id': 'm', 'timeout_seconds': 2}
