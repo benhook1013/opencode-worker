@@ -249,12 +249,14 @@ class LiveLatchShutdownTests(unittest.TestCase):
         live.remember(self.directory, result)
         api = mock.Mock()
         api.abort.return_value = False
-        api.cancellation_status.side_effect = ['idle', 'idle']
+        api.cancellation_status.side_effect = [TimeoutError('first poll'), 'idle', TimeoutError('recheck poll'), 'idle']
         api.cancellation_snapshot.side_effect = OSError('lost terminal observation')
 
         def signal(meta, kind, signum):
             self.assertEqual(api.mock_calls, [mock.call.abort('s'), mock.call.cancellation_status('s', deadline=mock.ANY),
+                                              mock.call.cancellation_status('s', deadline=mock.ANY),
                                               mock.call.cancellation_snapshot('s', 'm'),
+                                              mock.call.cancellation_status('s', deadline=mock.ANY),
                                               mock.call.cancellation_status('s', deadline=mock.ANY)])
             live.update(self.directory, server_lifecycle='stopped')
             return True

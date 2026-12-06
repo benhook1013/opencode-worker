@@ -245,6 +245,7 @@ class NativeClient:
             path = f'/session/{session_id}/message?limit=100&before=' + urllib.parse.quote(cursor, safe='')
 
     def snapshot(self, session_id, message_id):
+        started_at_ns = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
         messages = self.messages_since(session_id, message_id)
         questions = self.questions(session_id)
         native = self.request('GET', '/session/status').get(session_id, {'type': 'idle'})['type']
@@ -259,7 +260,8 @@ class NativeClient:
         observed_at_ns = time.monotonic_ns()
         candidates, last_user = request_history(messages, message_id)
         result = {'session_id': session_id, 'request_id': message_id, 'status': 'running' if native != 'idle' else 'queued',
-                  'native_status': native, 'text': '', 'questions': questions, 'observed_at_ns': observed_at_ns, 'observed_boot_id': boot_id(),
+                  'native_status': native, 'text': '', 'questions': questions,
+                  'observation_started_at_ns': started_at_ns, 'observed_at_ns': observed_at_ns, 'observed_boot_id': boot_id(),
                   'execution_observed': bool(candidates)}
         if questions:
             result['status'] = 'needs_input'

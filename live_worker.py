@@ -25,6 +25,7 @@ ROOT = Path(__file__).resolve().parent
 SHELL_PLUGIN = ROOT / 'command_environment.js'
 TERMINAL = {'complete', 'incomplete', 'failed', 'interrupted'}
 PROVISIONAL_IDLE_REASONS = {'idle_unfinished_assistant', 'idle_unanswered_continuation'}
+SHUTDOWN_IDLE_SECONDS = 10
 TIMEOUT_RECEIPT_LOCK = 'timeout-receipt.lock'
 
 
@@ -183,6 +184,18 @@ def older_observation(prior, result):
             and prior.get('observed_at_ns', 0) > result.get('observed_at_ns', 0))
 
 
+def idle_observation_overlaps_interruption(prior, result):
+    # Only a qualified timeout retry can prefer exact interruption evidence over an overlapping idle read.
+    if (result.get('status') != 'interrupted' or result.get('native_status') != 'idle' or shutdown_work_active(result)
+            or definitive_result(prior) or prior.get('native_status') != 'idle' or shutdown_work_active(prior)
+            or not all(result.get(field) and prior.get(field) == result[field]
+                       for field in ('session_id', 'request_id', 'observed_boot_id'))):
+        return False
+    stamps = (prior.get('observation_started_at_ns'), result.get('observation_started_at_ns'),
+              result.get('observed_at_ns'), prior.get('observed_at_ns'))
+    return all(isinstance(stamp, int) for stamp in stamps) and stamps[0] < stamps[1] <= stamps[2] < stamps[3]
+
+
 def reconcile_pending_timeout(meta, result):
     pending = meta.get('pending_timeout_cancellation')
     if (not pending or meta.get('pending_dispatch')
@@ -191,7 +204,8 @@ def reconcile_pending_timeout(meta, result):
         return
     meta['pending_timeout_cancellation'] = None
     previous = meta.get('request_cancellation') or {}
-    if result['status'] == 'interrupted' and previous.get('request_id') != pending['request_id']:
+    if (result['status'] == 'interrupted' and previous.get('request_id') != pending['request_id']
+            and meta.get('manual_abort_uncertain') != pending['request_id']):
         meta['request_cancellation'] = pending
 
 
@@ -298,22 +312,50 @@ def reconcile_timeout_before_manual_abort(directory, api, session, request_id):
                          f'native abort was not sent: {error}') from error
 
 
+def prepare_manual_abort(directory, session, saved):
+    with locked(directory / 'metadata.lock'):
+        latest = read(directory)
+        request_id = saved.get('current_request_id')
+        if (latest.get('session_id') != session or latest.get('current_request_id') != request_id
+                or latest.get('latest_turn') != saved.get('latest_turn')):
+            raise ValueError('Current request changed')
+        previous = latest.get('request_cancellation') or {}
+        pending = latest.get('pending_timeout_cancellation') or {}
+        prior_pending = saved.get('pending_timeout_cancellation') or {}
+        timed = request_id and (latest.get('timeout_seconds') or pending.get('request_id') == request_id
+                                or prior_pending.get('request_id') == request_id
+                                or latest.get('manual_abort_uncertain') == request_id
+                                or (previous.get('request_id') == request_id and previous.get('timeout_seconds')))
+        if timed and previous.get('request_id') != request_id and latest.get('manual_abort_uncertain') != request_id:
+            # An ACK or a lost response cannot distinguish a prior manual abort from a later timeout.
+            latest['manual_abort_uncertain'] = request_id
+            atomic(directory / 'metadata.json', latest)
+            return True
+        elif timed or (directory / TIMEOUT_RECEIPT_LOCK).exists():
+            batch.sync_directory(directory)
+        return False
+
+
+def clear_manual_abort_uncertainty(directory, request_id):
+    with locked(directory / 'metadata.lock'):
+        latest = read(directory)
+        if latest.get('current_request_id') == request_id == latest.get('manual_abort_uncertain'):
+            latest['manual_abort_uncertain'] = None
+            atomic(directory / 'metadata.json', latest)
+
+
 def cancel_request(directory, api, session, meta, timeout_seconds=None, *, require_interruption=False,
                    timeout_retry=None, busy_observation=None):
     # Caller holds control.lock, which orders cancellation against send and shutdown.
     request_id = meta.get('current_request_id')
     manual = timeout_seconds is None
     pending = meta.get('pending_timeout_cancellation') or {}
+    installed_uncertainty = False
     if manual:
         if request_id and pending.get('request_id') == request_id:
             reconcile_timeout_before_manual_abort(directory, api, session, request_id)
         try:
-            with locked(directory / 'metadata.lock'):
-                latest = read(directory)
-                if (latest.get('session_id') != session or latest.get('current_request_id') != request_id
-                        or latest.get('latest_turn') != meta.get('latest_turn')):
-                    raise ValueError('Current request changed')
-                batch.sync_directory(directory)
+            installed_uncertainty = prepare_manual_abort(directory, session, meta)
         except (OSError, ValueError) as error:
             raise ValueError(f'Could not verify durable timeout settlement; native abort was not sent: {error}') from error
     if api.abort(session) is not True or not request_id:
@@ -338,14 +380,20 @@ def cancel_request(directory, api, session, meta, timeout_seconds=None, *, requi
                 provisional = True
                 busy_observation = observed
             else:
-                if (timeout_seconds is not None and meta.get('pending_timeout_cancellation')
+                if manual and (definitive_result(observed) or (
+                        installed_uncertainty and observed.get('status') in {'running', 'queued'})):
+                    try:
+                        clear_manual_abort_uncertainty(directory, request_id)
+                    except OSError as error:
+                        report_stop_receipt_failure('settle the observed manual abort outcome', error)
+                elif (timeout_seconds is not None and meta.get('pending_timeout_cancellation')
                         and definitive_result(observed)):
                     remember(directory, observed)
                 return
     busy_execution = bool(busy_observation and busy_observation.get('execution_observed'))
     if timeout_retry is not None and not manual and (
             (interrupted and (not meta.get('pending_dispatch') or interrupted.get('execution_observed')))
-            or (busy_observation and (not meta.get('pending_dispatch') or busy_execution))):
+            or (busy_observation and (not meta.get('pending_dispatch') or busy_execution)) or provisional):
         timeout_retry.evidence = {'session_id': session, 'request_id': request_id,
                                   'turn': meta.get('latest_turn'), 'timeout_seconds': timeout_seconds,
                                   'result': interrupted, 'busy_execution': busy_execution}
@@ -358,6 +406,10 @@ def cancel_request(directory, api, session, meta, timeout_seconds=None, *, requi
                     timeout_retry.evidence = None
                 return
             previous = latest.get('request_cancellation') or {}
+            if not manual and latest.get('manual_abort_uncertain') == request_id:
+                if timeout_retry is not None:
+                    timeout_retry.evidence = None
+                return
             if timeout_retry is not None and not manual and (
                     previous.get('request_id') != request_id or previous.get('timeout_seconds')):
                 retained = latest.get('current_result') or {}
@@ -383,11 +435,12 @@ def cancel_request(directory, api, session, meta, timeout_seconds=None, *, requi
                 else:
                     latest['request_cancellation'] = cancellation
                     latest['pending_timeout_cancellation'] = None
+                if manual and latest.get('manual_abort_uncertain') == request_id:
+                    latest['manual_abort_uncertain'] = None
                 # An observer can retain the interruption while abort is in flight.
                 commit_retained_timeout(directory, latest, report_projection_failure=manual)
-        if interrupted is not None:
-            remember(directory, interrupted, report_projection_failure=manual)
-        if timeout_retry is not None:
+        result_settled = interrupted is None or remember(directory, interrupted, report_projection_failure=manual)
+        if timeout_retry is not None and result_settled:
             timeout_retry.evidence = None
     except (OSError, ValueError) as error:
         if not manual:
@@ -395,13 +448,13 @@ def cancel_request(directory, api, session, meta, timeout_seconds=None, *, requi
         report_stop_receipt_failure('retain the result of the acknowledged native abort', error)
 
 
-def retry_busy_timeout_ack(directory, evidence):
+def retry_timeout_ack(directory, evidence):
     with locked(directory / 'metadata.lock'):
         meta = read(directory)
         request_id = evidence['request_id']
         previous = meta.get('request_cancellation') or {}
         if (request_id != meta.get('current_request_id') or evidence['session_id'] != meta.get('session_id')
-                or evidence['turn'] != meta.get('latest_turn')):
+                or evidence['turn'] != meta.get('latest_turn') or meta.get('manual_abort_uncertain') == request_id):
             return
         retained = meta.get('current_result') or {}
         if (retained.get('request_id') == request_id and definitive_result(retained)
@@ -412,20 +465,24 @@ def retry_busy_timeout_ack(directory, evidence):
                 batch.sync_directory(directory)
             return
         if meta.get('pending_dispatch'):
-            if evidence.get('busy_execution'):
+            if evidence.get('busy_execution') or (evidence.get('result') or {}).get('execution_observed'):
                 confirm_dispatch(directory, meta, request_id, 'native_execution')
-            elif not recover_confirmed_dispatch(directory, meta):
-                return
+            else:
+                try:
+                    recover_confirmed_dispatch(directory, meta)
+                except FileNotFoundError:
+                    pass  # Keep the ACK provisional while dispatch evidence is absent.
         meta['pending_timeout_cancellation'] = {'request_id': request_id,
                                                 'timeout_seconds': evidence['timeout_seconds']}
         commit_retained_timeout(directory, meta)
 
 
-def enforce_after_busy_receipt_failure(api, session, meta, timeout_retry):
+def enforce_after_ack_receipt_failure(api, session, meta, timeout_retry):
     evidence = timeout_retry.evidence
     request_id = evidence['request_id']
     previous = meta.get('request_cancellation') or {}
-    if previous.get('request_id') == request_id and not previous.get('timeout_seconds'):
+    if (meta.get('manual_abort_uncertain') == request_id
+            or (previous.get('request_id') == request_id and not previous.get('timeout_seconds'))):
         return
     try:
         observed = api.cancellation_snapshot(session, request_id)
@@ -452,14 +509,30 @@ def enforce_timeout(directory, api, session, stopping=None, *, timeout_retry=Non
             evidence = timeout_retry.evidence
             if (evidence['session_id'] == session == meta.get('session_id')
                     and evidence['request_id'] == request_id and evidence['turn'] == meta.get('latest_turn')):
-                if evidence['result'] is None:
+                if evidence['result'] is not None:
+                    if remember(directory, evidence['result'], report_projection_failure=True, timeout_retry=evidence):
+                        timeout_retry.close()
+                        return
                     try:
-                        retry_busy_timeout_ack(directory, evidence)
-                    except OSError:
-                        enforce_after_busy_receipt_failure(api, session, meta, timeout_retry)
-                        raise
-                else:
-                    remember(directory, evidence['result'], timeout_retry=evidence)
+                        observed = api.cancellation_snapshot(session, request_id)
+                    except (OSError, ValueError):
+                        observed = {}
+                    if observed.get('request_id') == request_id and observed.get('session_id', session) == session:
+                        if observed.get('status') == 'interrupted':
+                            if evidence['result'].get('execution_observed'):
+                                evidence['busy_execution'] = True
+                            evidence['result'] = observed
+                            if remember(directory, observed, report_projection_failure=True, timeout_retry=evidence):
+                                timeout_retry.close()
+                                return
+                        elif definitive_result(observed):
+                            timeout_retry.close()
+                            return
+                try:
+                    retry_timeout_ack(directory, evidence)
+                except OSError:
+                    enforce_after_ack_receipt_failure(api, session, meta, timeout_retry)
+                    raise
                 timeout_retry.close()
                 return
             timeout_retry.close()
@@ -480,6 +553,9 @@ def enforce_timeout(directory, api, session, stopping=None, *, timeout_retry=Non
             return
         if current.get('status') in TERMINAL:
             remember(directory, current)
+            return
+        if meta.get('manual_abort_uncertain') == request_id:
+            api.abort(session)
             return
         # OpenCode 1.19.5 can acknowledge abort while a request is still queued
         # and the runner is idle. Keep trying after the deadline, but attribute
@@ -568,7 +644,7 @@ def recover_confirmed_dispatch(directory, meta):
     return True
 
 
-def repair_terminal_projection(directory, meta, *, required=False, require_settled=False):
+def repair_terminal_projection(directory, meta, *, required=False, observed=None):
     if not required and not definitive_result(meta.get('current_result') or {}):
         return
     with locked(directory / 'metadata.lock'):
@@ -580,20 +656,31 @@ def repair_terminal_projection(directory, meta, *, required=False, require_settl
                 raise ValueError('Prior request changed before timeout receipt verification; no task was staged')
             return
         pending = latest.get('pending_timeout_cancellation') or {}
-        if require_settled and pending.get('request_id') == request:
+        if observed is not None and pending.get('request_id') == request:
             raise ValueError(f'Prior request {request} has unresolved timeout attribution; no task was staged. '
                              'Wait for a definitive result or explicitly cancel to check and clear unresolved attribution. '
                              'Verify the prior request is terminal and idle, then retry.')
         retained = latest.get('current_result') or {}
         if retained.get('request_id') != request or not definitive_result(retained):
+            cancellation = latest.get('request_cancellation') or {}
+            if observed is not None and (definitive_result(observed) or (
+                    cancellation.get('request_id') == request and cancellation.get('timeout_seconds'))):
+                raise ValueError(f'Prior request {request} has no authoritative terminal result; no task was staged')
             return
+        if observed is not None:
+            expected = with_timeout_diagnostic(observed, latest)
+            observation_fields = {'observation_started_at_ns', 'observed_at_ns', 'observed_boot_id'}
+            conflicting = definitive_result(observed) and any(
+                retained.get(field) != value for field, value in expected.items() if field not in observation_fields)
+            if conflicting or shutdown_work_active(retained):
+                raise ValueError(f'Prior request {request} has a conflicting retained terminal result; no task was staged')
         if not turn_name:
             if required:
                 raise ValueError(f'Prior request {request} has no retained turn directory; no task was staged')
             return
         decorated = with_timeout_diagnostic(retained, latest)
         if decorated != retained:
-            if require_settled:
+            if observed is not None:
                 raise ValueError(f'Prior request {request} has no authoritative timeout result; no task was staged. Inspect status and retry')
             return
         turn = directory / turn_name
@@ -624,6 +711,9 @@ def repair_terminal_projection(directory, meta, *, required=False, require_settl
 def persist_result(directory, meta, result, *, report_projection_failure=False):
     # Caller holds metadata.lock. Explicit terminal receipts are authoritative before optional projections.
     reconcile_pending_timeout(meta, result)
+    if (definitive_result(result) and result.get('status') != 'interrupted' and not meta.get('pending_dispatch')
+            and meta.get('manual_abort_uncertain') == result.get('request_id')):
+        meta['manual_abort_uncertain'] = None
     decorated = with_timeout_diagnostic(result, meta)
     turn = directory / meta['latest_turn']
     optional_projections = report_projection_failure and definitive_result(decorated)
@@ -647,21 +737,23 @@ def remember(directory, result, *, report_projection_failure=False, timeout_retr
     with locked(directory / 'metadata.lock'):
         meta = read(directory)
         if not result.get('request_id') or result['request_id'] != meta.get('current_request_id'):
-            return
+            return bool(timeout_retry)
         prior = meta.get('current_result') or {}
         if timeout_retry:
             previous = meta.get('request_cancellation') or {}
             already_attributed = previous.get('request_id') == result['request_id']
             if (meta.get('session_id') != timeout_retry['session_id'] or meta.get('latest_turn') != timeout_retry['turn']
+                    or meta.get('manual_abort_uncertain') == result['request_id']
                     or (already_attributed and not previous.get('timeout_seconds'))):
-                return
+                return True
             if prior.get('request_id') == result['request_id']:
                 if definitive_result(prior) and prior.get('status') != 'interrupted':
-                    return
+                    return True
                 if prior.get('status') == 'interrupted' and older_observation(prior, result):
                     result = prior
-        if older_observation(prior, result):
-            return
+        if older_observation(prior, result) and not (
+                timeout_retry and idle_observation_overlaps_interruption(prior, result)):
+            return False
         provisional = provisional_idle_result(prior)
         pending_question = result.get('status') == 'needs_input' and result.get('questions')
         resumed = (result.get('native_status') == 'busy' or result.get('status') == 'running'
@@ -675,7 +767,8 @@ def remember(directory, result, *, report_projection_failure=False, timeout_retr
                 prior.pop('idle_unfinished_evidence', None)
                 if result.get('idle_unfinished_evidence'):
                     prior['idle_unfinished_evidence'] = result['idle_unfinished_evidence']
-                for field in ('observed_at_ns', 'observed_boot_id'):
+                prior.pop('observation_started_at_ns', None)
+                for field in ('observation_started_at_ns', 'observed_at_ns', 'observed_boot_id'):
                     if field in result:
                         prior[field] = result[field]
                 meta['current_result'] = prior
@@ -686,14 +779,19 @@ def remember(directory, result, *, report_projection_failure=False, timeout_retr
                 (timeout_retry.get('busy_execution') or timeout_retry['result'].get('execution_observed')))):
             confirm_dispatch(directory, meta, result['request_id'], 'native_execution')
         if timeout_retry:
-            if meta.get('pending_dispatch') and not recover_confirmed_dispatch(directory, meta):
-                return
+            if meta.get('pending_dispatch'):
+                try:
+                    if not recover_confirmed_dispatch(directory, meta):
+                        return False
+                except FileNotFoundError:
+                    return False
             if not already_attributed:
                 meta['request_cancellation'] = {'request_id': result['request_id'],
                                                 'timeout_seconds': timeout_retry['timeout_seconds']}
         persist_result(directory, meta, result, report_projection_failure=report_projection_failure)
     if result.get('error'):
         latch_request_error(directory, result['error'], result['request_id'])
+    return True
 
 
 def latch_request_error(directory, error, request_id=None):
@@ -1054,11 +1152,11 @@ def _send(directory, task, submission_id=None):
             current = api.snapshot(meta['session_id'], meta['current_request_id'])
             remember(directory, current)
             if (current.get('request_id') != meta['current_request_id']
+                    or current.get('session_id', meta['session_id']) != meta['session_id']
                     or current['status'] not in TERMINAL or current.get('native_status') != 'idle'):
                 raise ValueError('Prior request is still active; wait or cancel before a distinct submission')
-            if has_pending_timeout or definitive_result(current):
-                # No timeout attempt can create new pending attribution while control.lock is held.
-                repair_terminal_projection(directory, meta, required=True, require_settled=True)
+            # No timeout attempt can create new pending attribution while control.lock is held.
+            repair_terminal_projection(directory, meta, required=True, observed=current)
         turn = directory / ('turn-' + uuid.uuid4().hex)
         batch.private_dir(turn)
         batch.durable_text(turn / 'task.txt', task)
@@ -1076,7 +1174,8 @@ def _send(directory, task, submission_id=None):
                 'submission_id': submission_id, 'task_sha256': fingerprint, 'stage_status': 'staged', 'dispatch_status': 'pending'})
             update(directory, current_request_id=message, latest_turn=turn.name, submitted_at=time.time(),
                    current_result=None, request_cancellation=None, session_error=None,
-                   pending_timeout_cancellation=None, pending_submission=None, pending_dispatch=turn.name, status='queued')
+                   pending_timeout_cancellation=None, manual_abort_uncertain=None,
+                   pending_submission=None, pending_dispatch=turn.name, status='queued')
             try:
                 api.dispatch(meta['session_id'], message, payload)
             except OSError:
@@ -1458,15 +1557,26 @@ def require_durable_shutdown_result(directory, saved, status):
         raise shutdown_receipt_error(status, error) from error
 
 
+def observe_shutdown_idle(api, session, deadline, *, recheck=False):
+    while time.monotonic() < deadline:
+        try:
+            idle = api.cancellation_status(session, deadline=deadline) == 'idle'
+        except TimeoutError:
+            pass
+        else:
+            if idle or recheck:
+                return idle
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            time.sleep(min(0.05, remaining))
+    raise TimeoutError('Native shutdown idle wait expired')
+
+
 def finish_shutdown(directory, api, meta):
     session = meta['session_id']
-    deadline = time.monotonic() + 10
+    deadline = time.monotonic() + SHUTDOWN_IDLE_SECONDS
     try:
-        while api.cancellation_status(session, deadline=deadline) != 'idle':
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError('Native shutdown idle wait expired')
-            time.sleep(min(0.05, remaining))
+        observe_shutdown_idle(api, session, deadline)
     except (OSError, ValueError) as error:
         raise ValueError(f'Native cancellation cleanup not confirmed; backend retained for inspection: {error}') from error
     # Capture the result before signaling, while native cleanup is known to be complete.
@@ -1478,7 +1588,7 @@ def finish_shutdown(directory, api, meta):
             report_stop_receipt_failure('observe the terminal result after the first native idle check', error)
             # The first idle check no longer establishes cleanup after a missed observation.
             try:
-                idle = api.cancellation_status(session, deadline=deadline) == 'idle'
+                idle = observe_shutdown_idle(api, session, deadline, recheck=True)
             except (OSError, ValueError) as check_error:
                 raise ValueError('Native cancellation cleanup not confirmed on recheck; backend retained for inspection') from check_error
             latest = read(directory)
