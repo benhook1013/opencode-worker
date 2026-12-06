@@ -405,6 +405,28 @@ def retry_busy_timeout_ack(directory, evidence):
         commit_retained_timeout(directory, meta)
 
 
+def enforce_after_busy_receipt_failure(api, session, meta, timeout_retry):
+    evidence = timeout_retry.evidence
+    request_id = evidence['request_id']
+    previous = meta.get('request_cancellation') or {}
+    if previous.get('request_id') == request_id and not previous.get('timeout_seconds'):
+        return
+    try:
+        observed = api.cancellation_snapshot(session, request_id)
+    except (OSError, ValueError):
+        return
+    if observed.get('request_id') != request_id or observed.get('session_id', session) != session:
+        return
+    if observed.get('status') == 'interrupted':
+        if not meta.get('pending_dispatch') or observed.get('execution_observed') or evidence.get('busy_execution'):
+            evidence['result'] = observed
+    elif definitive_result(observed):
+        timeout_retry.close()
+    elif observed.get('native_status') in {'busy', 'retry'}:
+        # Enforce the deadline but retain only the evidence from the original acknowledged abort.
+        api.abort(session)
+
+
 def enforce_timeout(directory, api, session, stopping=None, *, timeout_retry=None):
     with locked(directory / 'control.lock', stopping=stopping):
         meta = read(directory)
@@ -415,7 +437,11 @@ def enforce_timeout(directory, api, session, stopping=None, *, timeout_retry=Non
             if (evidence['session_id'] == session == meta.get('session_id')
                     and evidence['request_id'] == request_id and evidence['turn'] == meta.get('latest_turn')):
                 if evidence['result'] is None:
-                    retry_busy_timeout_ack(directory, evidence)
+                    try:
+                        retry_busy_timeout_ack(directory, evidence)
+                    except OSError:
+                        enforce_after_busy_receipt_failure(api, session, meta, timeout_retry)
+                        raise
                 else:
                     remember(directory, evidence['result'], timeout_retry=evidence)
                 timeout_retry.close()
@@ -614,7 +640,8 @@ def remember(directory, result, *, report_projection_failure=False, timeout_retr
                 atomic(directory / meta['latest_turn'] / 'status.json', prior)
                 atomic(directory / 'metadata.json', meta)
             return
-        if result.get('execution_observed') or (timeout_retry and timeout_retry['result'].get('execution_observed')):
+        if (result.get('execution_observed') or (timeout_retry and
+                (timeout_retry.get('busy_execution') or timeout_retry['result'].get('execution_observed')))):
             confirm_dispatch(directory, meta, result['request_id'], 'native_execution')
         if timeout_retry:
             if meta.get('pending_dispatch') and not recover_confirmed_dispatch(directory, meta):
@@ -1378,13 +1405,33 @@ def shutdown_orphan(directory):
         wait_for_shutdown(directory, meta, signalled, time.monotonic() + 10)
 
 
+def require_durable_shutdown_interruption(directory, saved):
+    try:
+        with locked(directory / 'metadata.lock'):
+            latest = read(directory)
+            retained = latest.get('current_result') or {}
+            cursor = ('session_id', 'current_request_id', 'latest_turn')
+            if (any(latest.get(key) != saved.get(key) for key in cursor) or latest.get('pending_dispatch')
+                    or retained.get('request_id') != saved.get('current_request_id')
+                    or retained.get('status') != 'interrupted' or shutdown_work_active(retained)):
+                raise ValueError('Exact terminal interruption is absent from the current receipt')
+            batch.sync_directory(directory)
+    except (OSError, ValueError) as error:
+        raise ValueError(f'Could not durably retain the final interruption; '
+                         f'backend retained for inspection. Retry shutdown: {error}') from error
+
+
 def finish_shutdown(directory, api, meta):
     session = meta['session_id']
     deadline = time.monotonic() + 10
-    while api.request('GET', '/session/status').get(session, {'type': 'idle'})['type'] != 'idle':
-        if time.monotonic() >= deadline:
-            raise ValueError('Native cancellation cleanup not confirmed; backend retained for inspection')
-        time.sleep(0.05)
+    try:
+        while api.cancellation_status(session, deadline=deadline) != 'idle':
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError('Native shutdown idle wait expired')
+            time.sleep(min(0.05, remaining))
+    except (OSError, ValueError) as error:
+        raise ValueError(f'Native cancellation cleanup not confirmed; backend retained for inspection: {error}') from error
     # Capture the result before signaling, while native cleanup is known to be complete.
     request_id = meta.get('current_request_id')
     if request_id:
@@ -1394,7 +1441,7 @@ def finish_shutdown(directory, api, meta):
             report_stop_receipt_failure('observe the terminal result after the first native idle check', error)
             # The first idle check no longer establishes cleanup after a missed observation.
             try:
-                idle = api.request('GET', '/session/status').get(session, {'type': 'idle'})['type'] == 'idle'
+                idle = api.cancellation_status(session, deadline=deadline) == 'idle'
             except (OSError, ValueError) as check_error:
                 raise ValueError('Native cancellation cleanup not confirmed on recheck; backend retained for inspection') from check_error
             latest = read(directory)
@@ -1406,6 +1453,8 @@ def finish_shutdown(directory, api, meta):
                     or shutdown_work_active(retained)):
                 raise ValueError('Native cancellation cleanup not confirmed after snapshot failure; '
                                  'fresh idle and exact terminal evidence are required')
+            if retained['status'] == 'interrupted':
+                require_durable_shutdown_interruption(directory, meta)
         else:
             if observed.get('request_id') == request_id and shutdown_work_active(observed):
                 raise ValueError('Native cancellation cleanup not confirmed; active work observed, backend retained for inspection')
@@ -1415,7 +1464,12 @@ def finish_shutdown(directory, api, meta):
             try:
                 remember(directory, observed, report_projection_failure=True)
             except (OSError, ValueError) as error:
+                if observed['status'] == 'interrupted':
+                    raise ValueError(f'Could not durably retain the final interruption; '
+                                     f'backend retained for inspection. Retry shutdown: {error}') from error
                 report_stop_receipt_failure('retain the result after native cleanup was confirmed', error)
+            if observed['status'] == 'interrupted':
+                require_durable_shutdown_interruption(directory, meta)
     signalled = signal_owned(meta, 'owner', signal.SIGTERM) or signal_owned(meta, 'native_server', signal.SIGTERM)
     wait_for_shutdown(directory, meta, signalled, deadline)
 
