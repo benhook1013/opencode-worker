@@ -212,6 +212,87 @@ class LiveLatchShutdownTests(unittest.TestCase):
                 for key, value in (identity or {'owner_pid': None, 'native_server_pid': None}).items():
                     self.assertEqual(meta[key], value)
 
+    def test_stopped_cancel_resolves_or_clears_only_retained_timeout(self):
+        pending = {'request_id': 'm', 'timeout_seconds': 2}
+        for status in ('interrupted', 'incomplete'):
+            with self.subTest(status=status):
+                retained = {'request_id': 'm', 'status': status, 'text': 'retained'}
+                if status == 'incomplete':
+                    retained['incomplete_reason'] = 'dispatched_without_execution'
+                live.update(self.directory, server_lifecycle='stopped', request_cancellation=None,
+                            current_result=retained, pending_timeout_cancellation=pending)
+                with (mock.patch.object(live, 'client') as client, mock.patch.object(live, 'ensure_server') as launch,
+                      contextlib.redirect_stdout(io.StringIO())):
+                    self.assertEqual(live.main(['cancel', self.directory.name]), 0)
+                client.assert_not_called()
+                launch.assert_not_called()
+                meta = live.read(self.directory)
+                self.assertEqual(meta['server_lifecycle'], 'stopped')
+                self.assertIsNone(meta['pending_timeout_cancellation'])
+                if status == 'interrupted':
+                    self.assertEqual(meta['request_cancellation'], pending)
+                    self.assertEqual(meta['current_result']['reason'], 'timeout')
+                else:
+                    self.assertIsNone(meta['request_cancellation'])
+                    self.assertEqual(meta['current_result'], retained)
+
+    def test_stopped_cancel_does_not_touch_replacement_cursor(self):
+        pending = {'request_id': 'm', 'timeout_seconds': 2}
+        live.update(self.directory, server_lifecycle='stopped', pending_timeout_cancellation=pending)
+        lock = live.locked
+
+        @contextlib.contextmanager
+        def replace_on_launch_lock(path, **kwargs):
+            with lock(path, **kwargs):
+                if path.name == 'launch.lock':
+                    live.update(self.directory, server_lifecycle='starting', current_request_id='replacement')
+                yield
+
+        with (mock.patch.object(live, 'locked', side_effect=replace_on_launch_lock),
+              mock.patch.object(live, 'client') as client,
+              self.assertRaisesRegex(ValueError, 'backend changed before stopped cancellation')):
+            live.main(['cancel', self.directory.name])
+        client.assert_not_called()
+        meta = live.read(self.directory)
+        self.assertEqual(meta['current_request_id'], 'replacement')
+        self.assertEqual(meta['pending_timeout_cancellation'], pending)
+
+    def test_orphan_shutdown_requires_owner_exit_and_exact_idle_without_touching_result(self):
+        retained = {'request_id': 'm', 'status': 'incomplete', 'native_status': 'idle',
+                    'incomplete_reason': 'dispatched_without_execution', 'text': 'retained'}
+        live.remember(self.directory, retained)
+        safe = {'session_id': 's', **retained}
+        for outcome, observation in (('owner alive', safe),
+                                     ('wrong request', {**safe, 'request_id': 'other'}),
+                                     ('active', {**safe, 'native_status': 'busy'}),
+                                     ('definitive', {**safe, 'status': 'interrupted'}),
+                                     ('unverified native', safe), ('success', safe)):
+            with self.subTest(outcome=outcome):
+                live.update(self.directory, server_lifecycle='running', owner_pid=12, owner_start_ticks='100',
+                            owner_pgid=12, native_server_pid=13, native_server_start_ticks='101', native_server_pgid=13)
+                api = mock.Mock()
+                api.cancellation_snapshot.return_value = observation
+                with (mock.patch.object(live, 'client', return_value=api),
+                      mock.patch.object(live, 'recorded_process_exited', return_value=outcome != 'owner alive'),
+                      mock.patch.object(live, 'native_process_exited', return_value=outcome == 'success'),
+                      mock.patch.object(live, 'signal_owned', return_value=outcome == 'success') as signal_owned,
+                      contextlib.redirect_stdout(io.StringIO())):
+                    if outcome == 'success':
+                        self.assertEqual(live.main(['shutdown', self.directory.name, '--orphan']), 0)
+                    else:
+                        with self.assertRaises(ValueError):
+                            live.main(['shutdown', self.directory.name, '--orphan'])
+                if outcome in ('success', 'unverified native'):
+                    signal_owned.assert_called_once()
+                    self.assertEqual(signal_owned.call_args.args[1], 'native_server')
+                else:
+                    signal_owned.assert_not_called()
+                api.abort.assert_not_called()
+                latest = live.read(self.directory)
+                self.assertEqual(latest['current_result'], retained)
+                self.assertEqual(latest['server_lifecycle'], 'stopped' if outcome == 'success' else 'running')
+                self.assertEqual((self.turn / 'result.txt').read_text(), 'retained')
+
 
 if __name__ == '__main__':
     unittest.main()
