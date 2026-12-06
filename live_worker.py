@@ -1,6 +1,6 @@
 """CLI and lifecycle around native OpenCode sessions; no agent/provider execution loop."""
 import argparse
-from contextlib import contextmanager
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 import fcntl
 import json
 import hashlib
@@ -25,6 +25,7 @@ ROOT = Path(__file__).resolve().parent
 SHELL_PLUGIN = ROOT / 'command_environment.js'
 TERMINAL = {'complete', 'incomplete', 'failed', 'interrupted'}
 PROVISIONAL_IDLE_REASONS = {'idle_unfinished_assistant', 'idle_unanswered_continuation'}
+TIMEOUT_RECEIPT_LOCK = 'timeout-receipt.lock'
 
 
 class RequestAdvanced(Exception):
@@ -49,6 +50,44 @@ def locked(path, blocking=True, stopping=None):
             else:
                 raise InterruptedError('Shutdown interrupted lock wait')
         yield
+
+
+class TimeoutReceiptRetry:
+    def __init__(self, directory):
+        self.path = directory / TIMEOUT_RECEIPT_LOCK
+        self.guard = ExitStack()
+        self.evidence = None
+
+    def prepare(self):
+        # Reserve the inode before a timed request can run, without taking the claim.
+        with self.path.open('a'):
+            pass
+
+    @contextmanager
+    def attempt(self):
+        # Arm under control.lock before the abort and keep the claim only for an unfinished receipt.
+        self.guard.enter_context(locked(self.path, blocking=False))
+        try:
+            yield
+        finally:
+            if self.evidence is None:
+                self.close()
+
+    def close(self):
+        self.evidence = None
+        self.guard.close()
+
+
+def require_timeout_receipt_settled(directory):
+    # Caller holds control.lock. The owner needs it too, so never wait for this claim.
+    path = directory / TIMEOUT_RECEIPT_LOCK
+    if not path.exists():
+        return
+    try:
+        with locked(path, blocking=False):
+            pass
+    except BlockingIOError:
+        raise ValueError('The native owner is still saving a timeout receipt. Retry after it settles.') from None
 
 
 def read(directory):
@@ -269,8 +308,9 @@ def cancel_request(directory, api, session, meta, timeout_seconds=None, *, requi
                 if (proof.get('request_id') == request_id and proof.get('status') == 'interrupted'
                         and (not latest.get('pending_dispatch') or proof.get('execution_observed'))):
                     # Only evidence obtained under this acknowledged abort is eligible for retry.
-                    timeout_retry.update(session_id=session, request_id=request_id, turn=latest.get('latest_turn'),
-                                         timeout_seconds=timeout_seconds, result=proof)
+                    timeout_retry.evidence = {'session_id': session, 'request_id': request_id,
+                                              'turn': latest.get('latest_turn'), 'timeout_seconds': timeout_seconds,
+                                              'result': proof}
             if previous.get('request_id') != request_id:
                 cancellation = {'request_id': request_id, 'timeout_seconds': timeout_seconds}
                 if provisional or (not manual and latest.get('pending_dispatch')):
@@ -283,7 +323,7 @@ def cancel_request(directory, api, session, meta, timeout_seconds=None, *, requi
         if interrupted is not None:
             remember(directory, interrupted, report_projection_failure=manual)
         if timeout_retry is not None:
-            timeout_retry.clear()
+            timeout_retry.evidence = None
     except (OSError, ValueError) as error:
         if not manual:
             raise
@@ -295,13 +335,14 @@ def enforce_timeout(directory, api, session, stopping=None, *, timeout_retry=Non
         meta = read(directory)
         timeout = meta.get('timeout_seconds')
         request_id = meta.get('current_request_id')
-        if timeout_retry:
-            if (timeout_retry['session_id'] == session == meta.get('session_id')
-                    and timeout_retry['request_id'] == request_id and timeout_retry['turn'] == meta.get('latest_turn')):
-                remember(directory, timeout_retry['result'], timeout_retry=timeout_retry)
-                timeout_retry.clear()
+        if timeout_retry is not None and timeout_retry.evidence:
+            evidence = timeout_retry.evidence
+            if (evidence['session_id'] == session == meta.get('session_id')
+                    and evidence['request_id'] == request_id and evidence['turn'] == meta.get('latest_turn')):
+                remember(directory, evidence['result'], timeout_retry=evidence)
+                timeout_retry.close()
                 return
-            timeout_retry.clear()
+            timeout_retry.close()
         if not timeout or not request_id or time.time() - meta.get('submitted_at', time.time()) < timeout:
             return
         retained = meta.get('current_result') or {}
@@ -326,8 +367,9 @@ def enforce_timeout(directory, api, session, stopping=None, *, timeout_retry=Non
         # can start between this snapshot and abort, so inspect the result of a
         # positive acknowledgement before deciding whether to retry.
         queued_idle = current.get('status') == 'queued' and current.get('native_status') == 'idle'
-        cancel_request(directory, api, session, meta, timeout_seconds=timeout,
-                       require_interruption=queued_idle, timeout_retry=timeout_retry)
+        with timeout_retry.attempt() if timeout_retry is not None else nullcontext():
+            cancel_request(directory, api, session, meta, timeout_seconds=timeout,
+                           require_interruption=queued_idle, timeout_retry=timeout_retry)
 
 
 def with_timeout_diagnostic(result, meta):
@@ -562,7 +604,7 @@ def run_server(directory):
     os.umask(0o077)
     batch.private_dir(directory)
     batch.STATE = directory.parent
-    with locked(directory / 'server.lock', blocking=False):
+    with locked(directory / 'server.lock', blocking=False), closing(TimeoutReceiptRetry(directory)) as timeout_retry:
         meta = read(directory)
         settings = checked_settings(directory, meta)
         stopping = threading.Event()
@@ -572,6 +614,8 @@ def run_server(directory):
             if process and process.poll() is None:
                 process.terminate()
         try:
+            if meta.get('timeout_seconds'):
+                timeout_retry.prepare()
             if meta.get('allow_commands'):
                 if not SHELL_PLUGIN.is_file():
                     raise ValueError('Bundled shell environment hook is missing')
@@ -612,7 +656,6 @@ def run_server(directory):
                 if current.get('stop_requested'):
                     stopping.set()
                 idle_since = None
-                timeout_retry = {}
                 last_snapshot = float('-inf')
                 while process.poll() is None and not stopping.is_set():
                     try:
@@ -831,6 +874,7 @@ def _send(directory, task, submission_id=None):
         prior = prior_submission(directory, submission_id, fingerprint)
         if prior:
             return prior
+        require_timeout_receipt_settled(directory)
         meta = read(directory)
         if meta.get('pending_dispatch') or meta.get('pending_submission'):
             raise ValueError('Uncertain native submission blocks new tasks; inspect retained state. Nothing was redispatched.')
@@ -1091,6 +1135,7 @@ def configure_idle(directory, args):
     if not any(getattr(args, field, None) is not None for field in fields):
         return
     with locked(directory / 'control.lock'), locked(directory / 'launch.lock'):
+        require_timeout_receipt_settled(directory)
         meta = read(directory)
         if meta.get('pending_submission') or meta.get('pending_dispatch'):
             raise ValueError('Pending native submission is uncertain; inspect retained state before changing controls')
@@ -1272,6 +1317,7 @@ def main(argv=None):
                 meta = read(directory)
                 if meta.get('server_lifecycle') == 'starting':
                     raise ValueError(f'Backend is starting; retry {args.action} after it reports running or stopped')
+                require_timeout_receipt_settled(directory)
                 if args.action == 'shutdown':
                     update(directory, stop_requested=True)
                 if meta.get('server_lifecycle') == 'running':
