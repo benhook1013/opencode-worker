@@ -209,14 +209,37 @@ class NativeClient:
             response = self._cancellation_observation('snapshot', session_id,
                 message_id=message_id, dispatch=self.dispatch_context.get(key), idle=self.idle_unfinished.get(key))
         except (OSError, ValueError):
-            self.idle_unfinished.pop(key, None)
-            self.restored_idle_requests.add(key)
+            self._invalidate_request_idle_evidence(key)
             raise
-        if response['idle'] is None:
+        result = response['result']
+        if result['native_status'] != 'idle' or result['questions']:
+            self._invalidate_request_idle_evidence(key)
+        elif response['idle'] is None:
             self.idle_unfinished.pop(key, None)
         else:
             self.idle_unfinished[key] = tuple(response['idle'])
-        return response['result']
+        return result
+
+    def cancellation_unsent_snapshot(self, session_id, message_id):
+        """Observe a locally reserved, proven-unsent request without walking history."""
+        return self._cancellation_observation('unsent_snapshot', session_id, message_id=message_id)['result']
+
+    def _cancellation_unsent_snapshot(self, session_id, message_id):
+        started_at_ns = time.monotonic_ns()
+        # Recheck exact absence behind the first idle sample, like the legacy
+        # history-backed observation, but with a fixed number of point reads.
+        for _ in range(2):
+            absent = self._message_absent(session_id, message_id)
+            questions = self.questions(session_id)
+            status = self.request('GET', '/session/status').get(session_id, {'type': 'idle'})['type']
+            if not absent or questions or status != 'idle':
+                break
+        return {'session_id': session_id, 'request_id': message_id,
+                'current_user_request_observed': not absent, 'execution_observed': None if not absent else False,
+                'native_status': status, 'status': 'needs_input' if questions else
+                ('queued' if status == 'idle' else 'running'), 'questions': questions,
+                'observation_started_at_ns': started_at_ns, 'observed_at_ns': time.monotonic_ns(),
+                'observed_boot_id': boot_id()}
 
     def cancellation_status(self, session_id, *, deadline):
         try:
@@ -244,6 +267,10 @@ class NativeClient:
         if self.request('GET', session_path)['id'] != session_id:
             raise ValueError('Native session identity does not match the message lookup')
         return True
+
+    def _invalidate_request_idle_evidence(self, key):
+        self.idle_unfinished.pop(key, None)
+        self.restored_idle_requests.add(key)
 
     def _invalidate_session_idle_evidence(self, session_id):
         # A status poll identifies only the session. Drop intervals that cannot
@@ -313,7 +340,7 @@ class NativeClient:
             questions = self.questions(session_id)
             native = self.request('GET', '/session/status').get(session_id, {'type': 'idle'})['type']
         if questions or native != 'idle':
-            self.idle_unfinished.pop((session_id, message_id), None)
+            self._invalidate_request_idle_evidence((session_id, message_id))
         observed_at_ns = time.monotonic_ns()
         ordered = ordered_messages(messages)
         candidates, last_user = _request_history(ordered, message_id)
@@ -521,6 +548,9 @@ def _cancellation_observation_child():
         return
     if payload['operation'] == 'message_absent':
         json.dump({'result': api._message_absent(session, payload['message_id'])}, sys.stdout)
+        return
+    if payload['operation'] == 'unsent_snapshot':
+        json.dump({'result': api._cancellation_unsent_snapshot(session, payload['message_id'])}, sys.stdout)
         return
     if payload['operation'] != 'snapshot':
         raise ValueError('Unsupported cancellation observation')

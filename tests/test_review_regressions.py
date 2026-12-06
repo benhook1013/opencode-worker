@@ -365,6 +365,37 @@ class ReviewRegressions(unittest.TestCase):
                 if outcome in ('settle', 'active failure'):
                     self.assertEqual(result['text'], 'final partial')
 
+    def test_wait_uses_receipt_grace_when_active_failure_lands_before_control_lock(self):
+        interrupted = {'request_id': 'm', 'session_id': 's', 'status': 'interrupted',
+                       'native_status': 'busy', 'observed_boot_id': 'boot',
+                       'observed_at_ns': 10, 'text': 'partial'}
+        failed = {**interrupted, 'status': 'failed', 'observed_at_ns': 15}
+        pending = {'request_id': 'm', 'timeout_seconds': 2}
+        live.update(self.directory, current_result=failed, request_cancellation=None,
+                    pending_timeout_cancellation=pending)
+
+        def settle(seconds):
+            with live.locked(self.directory / 'control.lock', blocking=False):
+                live.remember(self.directory, {**interrupted, 'native_status': 'idle',
+                                               'observed_at_ns': 20, 'text': 'settled partial'})
+
+        with mock.patch.object(live.time, 'sleep', side_effect=settle) as sleep:
+            result = live.wait_result(self.directory, interrupted, 'm')
+        sleep.assert_called_once()
+        self.assertEqual(result['status'], 'interrupted')
+        self.assertEqual(result['reason'], 'timeout')
+        self.assertEqual(result['text'], 'settled partial')
+
+        # A new active failure without a pending receipt still follows the
+        # ordinary retained-result ordering. A settled failure also wins.
+        for retained, receipt in ((failed, None), ({**failed, 'native_status': 'idle'}, pending)):
+            with self.subTest(retained=retained, receipt=receipt):
+                live.update(self.directory, current_result=retained, request_cancellation=None,
+                            pending_timeout_cancellation=receipt)
+                with mock.patch.object(live.time, 'sleep') as sleep:
+                    self.assertEqual(live.wait_result(self.directory, interrupted, 'm')['status'], 'failed')
+                sleep.assert_not_called()
+
     def test_wait_keeps_exact_interruption_over_newer_provisional_and_allows_receipt_grace(self):
         interrupted = {'session_id': 's', 'request_id': 'm', 'status': 'interrupted', 'native_status': 'idle',
                        'observed_at_ns': 20, 'observed_boot_id': 'boot', 'text': 'partial'}

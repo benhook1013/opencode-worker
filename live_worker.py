@@ -824,12 +824,13 @@ def dispatch_proved_unsent(directory, meta):
 
 
 def repair_terminal_projection(directory, meta, *, required=False, observed=None, for_controls=False,
-                               metadata_locked=False):
+                               metadata_locked=False, before_adoption=False):
     def repairable(saved, result):
         return definitive_result(result) or (provisional_partial_result(result)
                                              and (required or saved.get('server_lifecycle') == 'stopped'))
 
-    refused = 'controls were not changed' if for_controls else 'no task was staged'
+    refused = 'controls were not changed' if for_controls else (
+        'native dispatch was not sent' if before_adoption else 'no task was staged')
     if not required and not repairable(meta, meta.get('current_result') or {}):
         return
     with (nullcontext() if metadata_locked else locked(directory / 'metadata.lock')):
@@ -892,7 +893,7 @@ def repair_terminal_projection(directory, meta, *, required=False, observed=None
                 write_status_projection(turn, retained, required=required)
             if not text_matches:
                 batch.durable_text(turn / 'result.txt', text)
-            if required and projection == retained and text_matches:
+            if required and not before_adoption and projection == retained and text_matches:
                 # A previous replace may be visible even if its directory sync failed.
                 batch.sync_directory(turn)
         except OSError as error:
@@ -1461,6 +1462,12 @@ def _send(directory, task, submission_id=None, *, staged=None):
                             and result_outcome(with_timeout_diagnostic(fresh_prior, latest)) != prior_outcome)):
                     raise ValueError('Prior request changed during staging; native dispatch was not sent. '
                                      'Retry the same task and submission ID after verifying the prior request is terminal and idle.')
+                if current is not None:
+                    # Staging ran outside metadata.lock. An observer may have updated the
+                    # prior projections but failed to commit its metadata. Recheck before
+                    # consuming the staged proof; matching files were verified pre-stage.
+                    repair_terminal_projection(directory, latest, required=True, metadata_locked=True,
+                                               before_adoption=True)
                 if 'staged_dispatch' in receipt:
                     if retry_path:
                         payload = staged_retry_payload(retry_path, retry_receipt, latest, task)
@@ -1569,6 +1576,13 @@ def wait_result(directory, result, request_id):
             retained = meta.get('current_result') or {}
             keep_interruption = (not meta.get('pending_dispatch')
                                  and preserves_retained_interruption(result, retained, meta))
+            if (not keep_interruption and retained.get('status') == 'failed'
+                    and shutdown_work_active(retained)
+                    and newer_retained_observation(retained, result, meta)
+                    and unsettled_interruption(result, meta)):
+                # An active failure is not a settled native result. Protect the
+                # same bounded receipt grace before and after the first poll.
+                keep_interruption = has_pending_timeout_receipt(meta) or timeout_receipt_occupied(directory)
             if (retained.get('request_id') == request_id
                     and not keep_interruption
                     and (newer_retained_observation(retained, result, meta)
@@ -2027,9 +2041,8 @@ def finish_unsent_dispatch_shutdown(directory, saved):
             raise ValueError('Unsent dispatch shutdown requires an exact retained refusal')
         local = receipt.get('dispatch_prepared_locally') is True
         api = client(directory, manual_abort=True)
-        if local and api.message_absent(session, request) is not True:
-            raise ValueError('Unsent dispatch shutdown requires proof that the prepared message is absent')
-        observed = api.cancellation_snapshot(session, request)
+        observed = (api.cancellation_unsent_snapshot(session, request) if local
+                    else api.cancellation_snapshot(session, request))
         target_present = observed.get('current_user_request_observed') is True
         if (observed.get('request_id') != request or observed.get('session_id') != session
                 or target_present == local or observed.get('native_status') != 'idle'

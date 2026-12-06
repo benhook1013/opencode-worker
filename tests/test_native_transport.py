@@ -204,6 +204,26 @@ class NativeServerTests(unittest.TestCase):
         with self.assertRaises(ConnectionError):
             unauthenticated.message_absent(self.session, message)
 
+    def test_native_unsent_snapshot_is_authenticated_and_retains_exact_presence(self):
+        message, payload = self.client.stage(self.session, 'Fixture task', 'openai/gpt-6-luna', 'high')
+        observed = self.client.cancellation_unsent_snapshot(self.session, message)
+        self.assertEqual((observed['session_id'], observed['request_id']), (self.session, message))
+        self.assertEqual((observed['status'], observed['native_status']), ('queued', 'idle'))
+        self.assertIs(observed['current_user_request_observed'], False)
+        self.assertIs(observed['execution_observed'], False)
+        self.assertEqual(observed['questions'], [])
+        with self.assertRaises(ConnectionError):
+            self.client.cancellation_unsent_snapshot(self.session + 'missing', message)
+        unauthenticated = transport.NativeClient(self.client.url, 'wrong-fixture-password', self.project)
+        with self.assertRaises(ConnectionError):
+            unauthenticated.cancellation_unsent_snapshot(self.session, message)
+        self.assertEqual(len(self.provider.requests), 0)
+        self.client.dispatch(self.session, message, payload)
+        self.assertEqual(self.client.wait(self.session, message, timeout=15)['status'], 'complete')
+        observed = self.client.cancellation_unsent_snapshot(self.session, message)
+        self.assertIs(observed['current_user_request_observed'], True)
+        self.assertIsNone(observed['execution_observed'])
+
     def test_native_delayed_provider_headers_and_output_survive_dispatch_grace(self):
         """Real pinned native execution remains live through >10s of provider silence, without clock mocks."""
         for mode in ('delayed_headers', 'delayed_output'):
@@ -748,6 +768,42 @@ class CancellationStatusTests(unittest.TestCase):
                         self.assertEqual(result['status'], 'queued', request)
                         self.assertEqual(result['idle_unfinished_evidence']['since'], 115)
                     self.assertEqual(api.snapshot('other-session', 'request')['status'], 'incomplete')
+
+    def test_unsent_api_rechecks_absence_questions_and_idle_without_history(self):
+        api = transport.NativeClient('http://127.0.0.1:1', 'fixture-only', '/fixture')
+        for second_present, second_questions, second_status, expected in (
+                (False, [], 'idle', ('queued', False, False)),
+                (True, [], 'idle', ('queued', True, None)),
+                (False, [{'id': 'pending', 'sessionID': 'session'}], 'idle', ('needs_input', False, False)),
+                (False, [], 'busy', ('running', False, False))):
+            with self.subTest(second_present=second_present, questions=second_questions, native=second_status):
+                missing = transport.urllib.error.HTTPError('fixture', 404, 'absent', {}, None)
+                responses = [missing, {'id': 'session'}, [], {}, {} if second_present else missing]
+                if not second_present:
+                    responses.append({'id': 'session'})
+                responses += [second_questions, {'session': {'type': second_status}}]
+                with mock.patch.object(api, 'request', side_effect=responses) as request:
+                    result = api._cancellation_unsent_snapshot('session', 'reserved')
+                point_reads = [mock.call('GET', '/session/session/message/reserved')]
+                tails = [mock.call('GET', '/question'), mock.call('GET', '/session/status')]
+                session_read = [mock.call('GET', '/session/session')]
+                self.assertEqual(request.call_args_list, point_reads + session_read + tails +
+                                 point_reads + ([] if second_present else session_read) + tails)
+                self.assertEqual((result['session_id'], result['request_id']), ('session', 'reserved'))
+                self.assertEqual((result['status'], result['current_user_request_observed'],
+                                  result['execution_observed']), expected)
+                self.assertLessEqual(result['observation_started_at_ns'], result['observed_at_ns'])
+
+    def test_unsent_snapshot_passes_exact_identity_to_bounded_child(self):
+        api = transport.NativeClient('http://127.0.0.1:1', 'fixture-only', '/fixture')
+        child = self.child({'native_status': 'idle', 'status': 'queued'})
+        with (mock.patch.object(transport.time, 'monotonic', side_effect=[100, 100.125, 100.25]),
+              mock.patch.object(transport.subprocess, 'Popen', return_value=child)):
+            self.assertEqual(api.cancellation_unsent_snapshot('session', 'reserved')['status'], 'queued')
+        child.communicate.assert_called_once_with(mock.ANY, timeout=0.875)
+        payload = json.loads(child.communicate.call_args.args[0])
+        self.assertEqual((payload['operation'], payload['session_id'], payload['message_id']),
+                         ('unsent_snapshot', 'session', 'reserved'))
 
     def test_status_passes_remaining_shutdown_budget_to_child(self):
         api = transport.NativeClient('http://127.0.0.1:1', 'fixture-only', '/fixture')

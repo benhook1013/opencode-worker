@@ -141,9 +141,14 @@ class LiveLatchShutdownTests(unittest.TestCase):
                     self.publish_stopped_while_signalling()
                     return True
 
+                inject_fallback_sync_failure = failure == 'fallback_sync'
+                fallback_sync_attempts = []
+
                 def sync(path):
                     if failure == 'fallback_sync' and path == self.directory and api.cancellation_status.call_count == 2:
-                        raise OSError('retained metadata directory sync failed')
+                        fallback_sync_attempts.append(path)
+                        if inject_fallback_sync_failure:
+                            raise OSError('retained metadata directory sync failed')
                     return sync_directory(path)
 
                 with (mock.patch.object(live, 'client', return_value=api),
@@ -158,11 +163,21 @@ class LiveLatchShutdownTests(unittest.TestCase):
                         self.assertIn('text projection failed', errors.getvalue())
                         stopped.assert_called_once()
                     else:
-                        with self.assertRaisesRegex(ValueError, 'Could not durably retain the final interruption.*Retry shutdown'):
+                        with self.assertRaisesRegex(ValueError, 'Could not durably retain the final interruption.*Retry shutdown') as rejected:
                             live.main(['shutdown', self.directory.name])
                         stopped.assert_not_called()
                         self.assertEqual(live.read(self.directory)['server_lifecycle'], 'running')
                         self.assertEqual(live.read(self.directory)['current_result'], retained)
+                        if failure == 'fallback_sync':
+                            self.assertIn('retained metadata directory sync failed', str(rejected.exception))
+                            self.assertEqual(fallback_sync_attempts, [self.directory])
+                            # Same retained diagnostic result and unavailable snapshot:
+                            # only the directory sync outcome differs on this retry.
+                            inject_fallback_sync_failure = False
+                            api.cancellation_status.reset_mock()
+                            self.assertEqual(live.main(['shutdown', self.directory.name]), 0)
+                            self.assertEqual(fallback_sync_attempts, [self.directory, self.directory])
+                            stopped.assert_called_once()
 
     def test_shutdown_retains_complete_and_failed_results_before_optional_projections(self):
         atomic = live.atomic
@@ -597,9 +612,6 @@ class LiveLatchShutdownTests(unittest.TestCase):
                     api.dispatch.side_effect = URLError(ConnectionRefusedError('refused on connect'))
                 api.cancellation_status.return_value = 'idle'
                 api.abort.return_value = False
-                api.message_absent.return_value = outcome != 'prepared message present'
-                if outcome == 'absence unavailable':
-                    api.message_absent.side_effect = TimeoutError('absence proof unavailable')
                 overrides = {'questions': {'questions': ['pending']},
                              'different request': {'request_id': 'different'},
                              'contradictory observation': {'current_user_request_observed': True},
@@ -618,7 +630,15 @@ class LiveLatchShutdownTests(unittest.TestCase):
                         live.remember(directory, activity)
                     return {**idle, **overrides.get(outcome, {})}
 
+                def unsent_snapshot(*args):
+                    if outcome == 'absence unavailable':
+                        raise TimeoutError('absence proof unavailable')
+                    if outcome == 'prepared message present':
+                        return {**idle, 'current_user_request_observed': True}
+                    return snapshot(*args)
+
                 api.cancellation_snapshot.side_effect = snapshot
+                api.cancellation_unsent_snapshot.side_effect = unsent_snapshot
 
                 def signal_owned(saved, kind, signum):
                     self.assertEqual(kind, 'owner')
@@ -691,10 +711,12 @@ class LiveLatchShutdownTests(unittest.TestCase):
                         api.abort.assert_called_once_with('s')
                     else:
                         api.abort.assert_not_called()
+                    api.message_absent.assert_not_called()
                     if outcome == 'lost response' or outcome.startswith('legacy'):
-                        api.message_absent.assert_not_called()
+                        api.cancellation_unsent_snapshot.assert_not_called()
                     else:
-                        api.message_absent.assert_called_once_with('s', 'staged')
+                        api.cancellation_unsent_snapshot.assert_called_once_with('s', 'staged')
+                        api.cancellation_snapshot.assert_not_called()
                     if outcome not in ('refused', 'lost response', 'legacy visible', 'older activity'):
                         self.assertFalse(live.read(directory)['stop_requested'])
 

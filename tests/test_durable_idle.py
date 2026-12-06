@@ -19,11 +19,11 @@ class DurableIdleTests(unittest.TestCase):
                 {'info': {'id': 'n', 'role': 'assistant', 'parentID': 'm', 'time': {}},
                  'parts': [{'type': 'text', 'text': 'partial'}]}]
 
-    def snapshot(self, api, now, messages=None, busy=False):
+    def snapshot(self, api, now, messages=None, busy=False, questions=None):
         with patch.object(native, 'boot_id', return_value='boot-one'), \
                 patch.object(native.time, 'monotonic', return_value=now), \
                 patch.object(api, 'messages_since', return_value=messages or self.messages()), \
-                patch.object(api, 'questions', return_value=[]), \
+                patch.object(api, 'questions', return_value=questions or []), \
                 patch.object(api, 'request', return_value={'s': {'type': 'busy'}} if busy else {}):
             return api.snapshot('s', 'm')
 
@@ -58,6 +58,28 @@ class DurableIdleTests(unittest.TestCase):
         result = self.snapshot(api, 112, busy=True)
         self.assertEqual(result['status'], 'running')
         self.assertEqual(result['native_status'], 'busy')
+        self.assertEqual(self.snapshot(api, 113)['status'], 'queued')
+
+    def test_first_busy_or_question_snapshot_blocks_late_restore_for_that_request(self):
+        old = self.terminal()
+        for options in ({'busy': True}, {'questions': [{'id': 'pending'}]}):
+            with self.subTest(options=options):
+                api = self.client()
+                expected = 'running' if options.get('busy') else 'needs_input'
+                self.assertEqual(self.snapshot(api, 112, **options)['status'], expected)
+                self.restore(api, old)
+                current = self.snapshot(api, 113)
+                self.assertEqual(current['status'], 'queued')
+                self.assertEqual(current['idle_unfinished_evidence']['since'], 113)
+                self.assertEqual(self.snapshot(api, 124)['status'], 'incomplete')
+
+    def test_busy_cancellation_snapshot_also_blocks_late_restore(self):
+        api = self.client()
+        old = self.terminal()
+        result = {**old, 'native_status': 'busy', 'questions': [], 'status': 'running'}
+        with patch.object(api, '_cancellation_observation', return_value={'result': result, 'idle': None}):
+            self.assertEqual(api.cancellation_snapshot('s', 'm')['status'], 'running')
+        self.restore(api, old)
         self.assertEqual(self.snapshot(api, 113)['status'], 'queued')
 
     def test_other_request_session_boot_or_unknown_boot_cannot_restore(self):
