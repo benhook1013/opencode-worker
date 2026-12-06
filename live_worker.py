@@ -20,7 +20,7 @@ import uuid
 from urllib.error import URLError
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import worker as batch
-from native_transport import NativeClient, live_settings, snapshot_due
+from native_transport import NativeClient, REQUEST_MARKER, live_settings, snapshot_due
 
 ROOT = Path(__file__).resolve().parent
 SHELL_PLUGIN = ROOT / 'command_environment.js'
@@ -29,6 +29,9 @@ PROVISIONAL_IDLE_REASONS = {'idle_unfinished_assistant', 'idle_unanswered_contin
 SHUTDOWN_IDLE_SECONDS = 10
 TIMEOUT_RECEIPT_LOCK = 'timeout-receipt.lock'
 WAIT_TIMEOUT_RECEIPT_SECONDS = 2
+OBSERVATION_FIELDS = {'observation_started_at_ns', 'observed_at_ns', 'observed_boot_id',
+                      'current_user_request_observed', 'idle_unfinished_evidence'}
+CONTROL_OVERRIDE_FIELDS = ('max_steps', 'max_output_tokens', 'context_window', 'model_output_limit', 'timeout', 'long_context')
 
 
 class RequestAdvanced(Exception):
@@ -198,6 +201,10 @@ def definitive_result(result):
 def older_observation(prior, result):
     return (prior.get('observed_boot_id') and prior.get('observed_boot_id') == result.get('observed_boot_id')
             and prior.get('observed_at_ns', 0) > result.get('observed_at_ns', 0))
+
+
+def result_outcome(result):
+    return {key: value for key, value in result.items() if key not in OBSERVATION_FIELDS and key != 'session_id'}
 
 
 def preserves_retained_interruption(prior, result, meta):
@@ -765,6 +772,9 @@ def repair_terminal_projection(directory, meta, *, required=False, observed=None
                              'Verify the prior request is terminal and idle, then retry.')
         retained = latest.get('current_result') or {}
         if (observed is not None and retained.get('request_id') == request
+                and retained.get('session_id', latest.get('session_id')) != latest.get('session_id')):
+            raise ValueError(f'Prior request {request} has a conflicting retained session; {refused}')
+        if (observed is not None and retained.get('request_id') == request
                 and retained.get('session_id', latest.get('session_id')) == latest.get('session_id')
                 and (shutdown_work_active(retained) or (not provisional_idle_result(retained)
                     and not definitive_result(retained) and older_observation(retained, observed)))):
@@ -777,10 +787,9 @@ def repair_terminal_projection(directory, meta, *, required=False, observed=None
                 raise ValueError(f'Prior request {request} has no authoritative terminal result; {refused}')
             return
         if observed is not None:
-            expected = with_timeout_diagnostic(observed, latest)
-            observation_fields = {'observation_started_at_ns', 'observed_at_ns', 'observed_boot_id'}
+            expected = result_outcome(with_timeout_diagnostic(observed, latest))
             conflicting = definitive_result(observed) and any(
-                retained.get(field) != value for field, value in expected.items() if field not in observation_fields)
+                retained.get(field) != value for field, value in expected.items())
             if conflicting or shutdown_work_active(retained):
                 raise ValueError(f'Prior request {request} has a conflicting retained terminal result; {refused}')
         if not turn_name:
@@ -1199,10 +1208,54 @@ def prior_submission(directory, submission_id, fingerprint):
                     raise ValueError('Submission ID already names a different task; nothing was replayed')
                 if saved.get('stage_status') == 'pending':
                     raise ValueError('Prior submission has uncertain native staging; inspect the retained session before any explicit new task. Nothing was replayed.')
-                if saved.get('dispatch_status') == 'pending':
+                if (saved.get('dispatch_status') == 'pending'
+                        and not (saved.get('stage_status') == 'staged' and isinstance(saved.get('staged_dispatch'), dict))):
                     raise ValueError('Prior submission has uncertain native dispatch; inspect status. Nothing was redispatched.')
-                return {**saved, 'run_id': directory.name, 'already_submitted': True}
+                return path, saved
     return None
+
+
+def require_unblocked_staging(directory, meta, retry_path=None):
+    if meta.get('pending_submission'):
+        raise ValueError('Uncertain native staging blocks new submissions; inspect retained state')
+    for path in directory.glob('turn-*/receipt.json'):
+        if path == retry_path:
+            continue
+        receipt = json.loads(path.read_text())
+        adopted = (meta.get('latest_turn') == path.parent.name
+                   and meta.get('current_request_id') == receipt.get('request_id'))
+        if receipt.get('stage_status') == 'pending' or (receipt.get('dispatch_status') == 'pending' and not adopted):
+            raise ValueError('Uncertain native staging receipt blocks new submissions; inspect retained state')
+
+
+def submission_cursor(meta):
+    return {key: meta.get(key) for key in ('session_id', 'current_request_id', 'latest_turn', 'settings_sha256')}
+
+
+def staged_retry_payload(path, receipt, meta, task):
+    staged = receipt['staged_dispatch']
+    message = receipt.get('request_id')
+    payload = staged.get('payload')
+    provider, model_id = meta['model'].split('/', 1)
+    if (not isinstance(message, str) or not message or message == meta.get('current_request_id')
+            or receipt.get('session_id') != meta.get('session_id') or receipt.get('dispatch_delivery')
+            or staged.get('previous') != submission_cursor(meta) or not meta.get('current_request_id')
+            or not meta.get('latest_turn') or json.loads(path.read_text()) != receipt
+            or (path.parent / 'task.txt').read_bytes() != task.encode()
+            or not isinstance(payload, dict) or payload.keys() != {'agent', 'variant', 'model', 'parts'}
+            or payload.get('agent') != 'worker'
+            or payload.get('model') != {'providerID': provider, 'modelID': model_id}
+            or payload.get('variant') != meta.get('reasoning')):
+        raise ValueError('Staged retry proof does not match this worker and task; nothing was dispatched')
+    parts = payload.get('parts')
+    if (not isinstance(parts, list) or not parts or any(
+            not isinstance(part, dict) or not isinstance(part.get('id'), str) or not part['id']
+            or part.get('type') != 'text' or not isinstance(part.get('text'), str)
+            or not isinstance(part.get('metadata'), dict) or part['metadata'].get(REQUEST_MARKER) != message
+            for part in parts) or len({part['id'] for part in parts}) != len(parts)
+            or ''.join(part['text'] for part in parts) != task):
+        raise ValueError('Staged retry payload does not match the native task; nothing was dispatched')
+    return payload
 
 
 def require_known_dispatch(directory):
@@ -1221,45 +1274,42 @@ def send(directory, task, submission_id=None, controls=None):
         fingerprint = hashlib.sha256(task.encode()).hexdigest()
         prior = prior_submission(directory, submission_id or fingerprint, fingerprint)
         if prior:
-            return prior
+            _, saved = prior
+            if saved.get('dispatch_status') != 'pending':
+                receipt = {key: value for key, value in saved.items() if key != 'staged_dispatch'}
+                return {**receipt, 'run_id': directory.name, 'already_submitted': True}
+            if any(getattr(controls, field, None) is not None for field in CONTROL_OVERRIDE_FIELDS):
+                raise ValueError('Retry the staged submission with its original task and ID and omit control overrides')
+            return _send(directory, task, submission_id, staged=prior)
         if controls is not None:
+            require_unblocked_staging(directory, read(directory))
             configure_idle(directory, controls)
         return _send(directory, task, submission_id)
 
 
-def _send(directory, task, submission_id=None):
+def _send(directory, task, submission_id=None, *, staged=None):
     if not task.strip():
         raise ValueError('Task file is empty')
     require_known_dispatch(directory)
     fingerprint = hashlib.sha256(task.encode()).hexdigest()
     submission_id = submission_id or fingerprint
-    prior = prior_submission(directory, submission_id, fingerprint)
-    if prior:
-        return prior
-    if read(directory).get('pending_submission'):
-        raise ValueError('Uncertain native staging blocks new submissions; inspect retained state')
+    retry_path, retry_receipt = staged or (None, None)
+    initial = read(directory)
+    require_unblocked_staging(directory, initial, retry_path=retry_path)
+    if retry_path:
+        staged_retry_payload(retry_path, retry_receipt, initial, task)
     with batch.credit_lock():
         batch.credit_preflight()
     batch.validate_worktree(read(directory)['worktree'])
     ensure_server(directory)
     with locked(directory / 'control.lock'):
-        prior = prior_submission(directory, submission_id, fingerprint)
-        if prior:
-            return prior
         require_timeout_receipt_settled(directory)
         meta = read(directory)
         if meta.get('pending_dispatch') or meta.get('pending_submission'):
             raise ValueError('Uncertain native submission blocks new tasks; inspect retained state. Nothing was redispatched.')
         if meta.get('stop_requested'):
             raise ValueError('Native backend is stopping; no task was staged. Retry explicitly after shutdown completes')
-        def unresolved_receipt(path):
-            receipt = json.loads(path.read_text())
-            adopted = (meta.get('latest_turn') == path.parent.name
-                       and meta.get('current_request_id') == receipt.get('request_id'))
-            return (receipt.get('stage_status') == 'pending'
-                    or (receipt.get('dispatch_status') == 'pending' and not adopted))
-        if any(unresolved_receipt(path) for path in directory.glob('turn-*/receipt.json')):
-            raise ValueError('Uncertain native staging receipt blocks new submissions; inspect retained state')
+        require_unblocked_staging(directory, meta, retry_path=retry_path)
         batch.validate_worktree(meta['worktree'])
         api = client(directory)
         current = None
@@ -1274,31 +1324,63 @@ def _send(directory, task, submission_id=None):
                     or current.get('session_id', meta['session_id']) != meta['session_id']
                     or current['status'] not in TERMINAL or current.get('native_status') != 'idle'):
                 raise ValueError('Prior request is still active; wait or cancel before a distinct submission')
-        turn = directory / ('turn-' + uuid.uuid4().hex)
+        if retry_path:
+            if retry_receipt['staged_dispatch'].get('previous') != submission_cursor(meta):
+                raise ValueError('Staged retry proof does not match this worker and task; nothing was dispatched')
+            message = retry_receipt['request_id']
+            target = api.cancellation_snapshot(meta['session_id'], message)
+            if (target.get('request_id') != message or target.get('session_id') != meta['session_id']
+                    or target.get('current_user_request_observed') is not True or target.get('status') != 'queued'
+                    or target.get('native_status') != 'idle' or target.get('execution_observed') is not False
+                    or target.get('questions') != []):
+                raise ValueError('Staged retry requires the exact idle native task without execution or questions')
+            turn = retry_path.parent
+        else:
+            turn = directory / ('turn-' + uuid.uuid4().hex)
+        receipt_path = turn / 'receipt.json'
         with batch.credit_lock():
             batch.credit_preflight()
             with locked(directory / 'metadata.lock'):
                 if current is not None:
                     repair_terminal_projection(directory, meta, required=True, observed=current, metadata_locked=True)
-                batch.private_dir(turn)
-                batch.durable_text(turn / 'task.txt', task)
-                atomic(turn / 'receipt.json', {'submission_id': submission_id, 'task_sha256': fingerprint,
-                    'stage_status': 'pending', 'session_id': meta['session_id']})
-            try:
-                message, payload = api.stage(meta['session_id'], task, meta['model'], meta['reasoning'])
-            except OSError:
-                update(directory, pending_submission=turn.name)
-                raise ValueError(f'Worker {directory.name} retained an uncertain staging receipt; inspect native state before any new submission') from None
-            # Persist identity before starting execution, including ambiguous transport failures.
-            atomic(turn / 'receipt.json', {'request_id': message, 'session_id': meta['session_id'],
-                'submission_id': submission_id, 'task_sha256': fingerprint, 'stage_status': 'staged', 'dispatch_status': 'pending'})
+                prior_outcome = result_outcome(read(directory).get('current_result') or {})
+                if retry_path:
+                    batch.sync_directory(turn)
+                else:
+                    batch.private_dir(turn)
+                    batch.durable_text(turn / 'task.txt', task)
+                    atomic(receipt_path, {'submission_id': submission_id, 'task_sha256': fingerprint,
+                        'stage_status': 'pending', 'session_id': meta['session_id']})
+            if retry_path:
+                receipt = retry_receipt
+            else:
+                try:
+                    message, payload = api.stage(meta['session_id'], task, meta['model'], meta['reasoning'])
+                except OSError:
+                    update(directory, pending_submission=turn.name)
+                    raise ValueError(f'Worker {directory.name} retained an uncertain staging receipt; inspect native state before any new submission') from None
+                receipt = {'request_id': message, 'session_id': meta['session_id'], 'submission_id': submission_id,
+                           'task_sha256': fingerprint, 'stage_status': 'staged', 'dispatch_status': 'pending'}
+                if current is not None:
+                    receipt['staged_dispatch'] = {'payload': payload, 'previous': submission_cursor(meta)}
+                atomic(receipt_path, receipt)
             with locked(directory / 'metadata.lock'):
                 latest = read(directory)
-                try:
-                    if current is not None:
-                        repair_terminal_projection(directory, meta, required=True, observed=current, metadata_locked=True)
-                except (OSError, ValueError) as error:
-                    raise ValueError(f'Staging receipt retained for inspection; native dispatch was not sent: {error}') from error
+                retained = latest.get('current_result') or {}
+                pending_timeout = latest.get('pending_timeout_cancellation') or {}
+                if (submission_cursor(latest) != submission_cursor(meta) or latest.get('pending_dispatch')
+                        or latest.get('pending_submission') or latest.get('stop_requested')
+                        or (current is not None and pending_timeout.get('request_id') == meta['current_request_id'])
+                        or shutdown_work_active(retained)
+                        or retained.get('session_id', meta['session_id']) != meta['session_id']
+                        or result_outcome(retained) != prior_outcome):
+                    raise ValueError('Prior request changed during staging; native dispatch was not sent. '
+                                     'Retry the same task and submission ID after verifying the prior request is terminal and idle.')
+                if 'staged_dispatch' in receipt:
+                    if retry_path:
+                        payload = staged_retry_payload(retry_path, retry_receipt, latest, task)
+                    # Durably consume the proof before publishing the new cursor or sending any dispatch.
+                    atomic(receipt_path, {key: value for key, value in receipt.items() if key != 'staged_dispatch'})
                 latest.update(current_request_id=message, latest_turn=turn.name, submitted_at=time.time(),
                     current_result=None, request_cancellation=None, session_error=None,
                     pending_timeout_cancellation=None, manual_abort_uncertain=None,
@@ -1443,9 +1525,10 @@ def await_timeout_receipt(directory, result, saved):
         try:
             with locked(directory / 'control.lock', blocking=False):
                 latest = read(directory)
-                if (any(latest.get(key) != saved.get(key) for key in cursor)
-                        or newer_definitive_wait_result(result, latest)
-                        or not unsettled_interruption(result, latest) or not timeout_receipt_occupied(directory)):
+                if any(latest.get(key) != saved.get(key) for key in cursor):
+                    break
+                result = newer_definitive_wait_result(result, latest) or result
+                if not unsettled_interruption(result, latest) or not timeout_receipt_occupied(directory):
                     break
         except BlockingIOError:
             continue
@@ -1605,8 +1688,7 @@ def require_control_result(directory, saved, *, observed=None):
 
 
 def configure_idle(directory, args):
-    fields = ('max_steps', 'max_output_tokens', 'context_window', 'model_output_limit', 'timeout', 'long_context')
-    if not any(getattr(args, field, None) is not None for field in fields):
+    if not any(getattr(args, field, None) is not None for field in CONTROL_OVERRIDE_FIELDS):
         return
     with locked(directory / 'control.lock'), locked(directory / 'launch.lock'):
         require_timeout_receipt_settled(directory)
@@ -1809,8 +1891,7 @@ def signal_after_shutdown_result(directory, saved, observed):
                     or not definitive_result(retained) or shutdown_work_active(retained)):
                 raise ValueError('Exact terminal result is absent from the current receipt')
             expected = with_timeout_diagnostic(observed, latest)
-            context = {'session_id', 'observation_started_at_ns', 'observed_at_ns', 'observed_boot_id'}
-            if any(retained.get(field) != expected.get(field) for field in (retained.keys() | expected.keys()) - context):
+            if result_outcome(retained) != result_outcome(expected):
                 raise ValueError('The retained terminal result conflicts with the final native observation')
             batch.sync_directory(directory)
             return signal_owned(saved, 'owner', signal.SIGTERM) or signal_owned(saved, 'native_server', signal.SIGTERM)

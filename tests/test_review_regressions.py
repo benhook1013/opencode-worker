@@ -281,6 +281,49 @@ class ReviewRegressions(unittest.TestCase):
                 self.assertEqual(result['text'], 'final' if retained == complete else 'partial')
                 self.assertEqual(bool(result.get('timeout_attribution_unresolved')), retained != complete)
 
+    def test_wait_continues_for_newer_interruption_with_one_receipt_grace_budget(self):
+        previous = {'session_id': 's', 'request_id': 'm', 'status': 'interrupted', 'observed_boot_id': 'boot',
+                    'observed_at_ns': 10, 'text': 'initial partial'}
+        timeout = {'request_id': 'm', 'timeout_seconds': 2}
+        for outcome in ('settled', 'complete', 'deadline'):
+            with self.subTest(outcome=outcome):
+                live.update(self.directory, current_result=previous, request_cancellation=None)
+                claim = live.TimeoutReceiptRetry(self.directory)
+                elapsed = 0
+                polls = 0
+
+                def owner_step(seconds):
+                    nonlocal elapsed, polls
+                    elapsed += seconds
+                    polls += 1
+                    with live.locked(self.directory / 'control.lock', blocking=False):
+                        latest = {**previous, 'observed_at_ns': 10 + polls, 'text': f'partial {polls}'}
+                        if polls == 2 and outcome == 'settled':
+                            live.update(self.directory, current_result=latest, request_cancellation=timeout)
+                            claim.close()
+                        elif polls == 2 and outcome == 'complete':
+                            live.update(self.directory, current_result={**latest, 'status': 'complete', 'text': 'final'})
+                        else:
+                            live.update(self.directory, current_result=latest)
+
+                with (claim.attempt(), mock.patch.object(live, 'WAIT_TIMEOUT_RECEIPT_SECONDS', 0.15),
+                      mock.patch.object(live.time, 'monotonic', side_effect=lambda: elapsed),
+                      mock.patch.object(live.time, 'sleep', side_effect=owner_step)):
+                    result = live.wait_result(self.directory, previous, 'm')
+                self.assertEqual(polls, 3 if outcome == 'deadline' else 2)
+                self.assertLessEqual(elapsed, 0.15)
+                if outcome == 'settled':
+                    self.assertEqual(result['status'], 'interrupted')
+                    self.assertEqual(result['text'], 'partial 2')
+                    self.assertEqual(result['reason'], 'timeout')
+                elif outcome == 'complete':
+                    self.assertEqual(result['status'], 'complete')
+                    self.assertEqual(result['text'], 'final')
+                else:
+                    self.assertEqual(result['status'], 'interrupted')
+                    self.assertEqual(result['text'], 'partial 3')
+                    self.assertTrue(result['timeout_attribution_unresolved'])
+
     def test_wait_keeps_exact_interruption_over_newer_provisional_and_allows_receipt_grace(self):
         interrupted = {'session_id': 's', 'request_id': 'm', 'status': 'interrupted', 'native_status': 'idle',
                        'observed_at_ns': 20, 'observed_boot_id': 'boot', 'text': 'partial'}
@@ -2203,7 +2246,8 @@ class ReviewRegressions(unittest.TestCase):
                 with (mock.patch.object(worker, 'STATE', self.root), mock.patch.object(live, 'ensure_server'),
                       mock.patch.object(live, 'client', return_value=api)):
                     worker.credit_save(False, None)
-                    with self.assertRaisesRegex(ValueError, 'Newer native work was retained'):
+                    refused = 'Newer native work was retained' if window == 'before stage' else 'native dispatch was not sent'
+                    with self.assertRaisesRegex(ValueError, refused):
                         live.send(self.directory, 'distinct', window)
                     if window == 'during stage':
                         with self.assertRaisesRegex(ValueError, 'Uncertain native staging receipt'):
@@ -2221,6 +2265,157 @@ class ReviewRegressions(unittest.TestCase):
                     self.assertEqual(receipt['dispatch_status'], 'pending')
                     self.assertEqual(receipt['request_id'], 'staged')
 
+    def test_distinct_send_reuses_durable_outcome_when_staging_changes_observation_markers(self):
+        prior = {'session_id': 's', 'request_id': 'm', 'status': 'complete', 'native_status': 'idle',
+                 'text': 'prior answer', 'current_user_request_observed': True, 'observed_boot_id': 'boot',
+                 'observed_at_ns': 10}
+        live.remember(self.directory, prior)
+        refreshed = {**prior, 'observed_at_ns': 20}
+        refreshed.pop('current_user_request_observed')
+        api = mock.Mock()
+        # The first check also compares terminal content when the native read lacks A's marker.
+        api.snapshot.return_value = {**refreshed, 'observed_at_ns': 5}
+        real_sync = worker.sync_directory
+        stage_started = False
+
+        def stage(*args):
+            nonlocal stage_started
+            live.remember(self.directory, refreshed)
+            stage_started = True
+            return 'next', {}
+
+        def sync(path):
+            if stage_started and path == self.turn:
+                raise OSError('earlier turn is unavailable for extra sync')
+            return real_sync(path)
+
+        api.stage.side_effect = stage
+        with (mock.patch.object(worker, 'STATE', self.root), mock.patch.object(live, 'ensure_server'),
+              mock.patch.object(live, 'client', return_value=api),
+              mock.patch.object(worker, 'sync_directory', side_effect=sync)):
+            worker.credit_save(False, None)
+            self.assertEqual(live.send(self.directory, 'distinct', 'new')['request_id'], 'next')
+        api.dispatch.assert_called_once_with('s', 'next', {})
+        self.assertEqual(json.loads((self.turn / 'status.json').read_text()), refreshed)
+
+    def test_explicit_same_submission_recovers_exact_staged_task_and_consumes_proof_before_dispatch(self):
+        from argparse import Namespace
+        task = 'distinct'
+        prior = {'session_id': 's', 'request_id': 'm', 'status': 'incomplete', 'native_status': 'idle',
+                 'incomplete_reason': 'idle_unfinished_assistant', 'text': 'prior answer',
+                 'observed_boot_id': 'boot', 'observed_at_ns': 10}
+        active = {**prior, 'status': 'running', 'native_status': 'busy', 'observed_at_ns': 20}
+        target = {'session_id': 's', 'request_id': 'staged', 'status': 'queued', 'native_status': 'idle',
+                  'current_user_request_observed': True, 'execution_observed': False, 'questions': []}
+        payload = {'agent': 'worker', 'variant': 'high', 'model': {'providerID': 'openai', 'modelID': 'gpt-6-luna'},
+                   'parts': [{'type': 'text', 'id': 'native-part', 'text': task,
+                              'metadata': {transport.REQUEST_MARKER: 'staged'}}]}
+        api = mock.Mock()
+        api.snapshot.return_value = prior
+        live.update(self.directory, settings_sha256='initial-settings')
+
+        def stage(*args):
+            live.remember(self.directory, active)
+            return 'staged', payload
+
+        api.stage.side_effect = stage
+        with (mock.patch.object(worker, 'STATE', self.root), mock.patch.object(live, 'ensure_server'),
+              mock.patch.object(live, 'client', return_value=api),
+              mock.patch.object(live, 'configure_idle') as configure):
+            worker.credit_save(False, None)
+            with self.assertRaisesRegex(ValueError, 'native dispatch was not sent'):
+                live.send(self.directory, task, 'key')
+            path, = self.directory.glob('turn-*/receipt.json')
+            receipt = json.loads(path.read_text())
+            self.assertEqual(receipt['staged_dispatch']['payload'], payload)
+            self.assertEqual(live.read(self.directory)['current_result'], active)
+            api.dispatch.assert_not_called()
+
+            with self.assertRaisesRegex(ValueError, 'Uncertain native staging receipt'):
+                live.send(self.directory, task, 'other', controls=Namespace(timeout=6))
+            with self.assertRaisesRegex(ValueError, 'different task'):
+                live.send(self.directory, 'changed task', 'key')
+            with self.assertRaisesRegex(ValueError, 'omit control overrides'):
+                live.send(self.directory, task, 'key', controls=Namespace(timeout=6))
+            configure.assert_not_called()
+            self.assertEqual(live.read(self.directory)['settings_sha256'], 'initial-settings')
+
+            live.update(self.directory, settings_sha256='changed-settings')
+            with self.assertRaisesRegex(ValueError, 'Staged retry proof does not match'):
+                live.send(self.directory, task, 'key')
+            live.update(self.directory, settings_sha256='initial-settings')
+            malformed = {**receipt['staged_dispatch'], 'payload': {**payload, 'noReply': True}}
+            live.atomic(path, {**receipt, 'staged_dispatch': malformed})
+            with self.assertRaisesRegex(ValueError, 'Staged retry proof does not match'):
+                live.send(self.directory, task, 'key')
+            live.atomic(path, receipt)
+
+            api.snapshot.return_value = active
+            with self.assertRaisesRegex(ValueError, 'Prior request is still active'):
+                live.send(self.directory, task, 'key')
+            api.cancellation_snapshot.assert_not_called()
+            complete = {**prior, 'status': 'complete', 'observed_at_ns': 30}
+            complete.pop('incomplete_reason')
+            api.snapshot.return_value = complete
+            api.cancellation_snapshot.return_value = {**target, 'current_user_request_observed': False}
+            with self.assertRaisesRegex(ValueError, 'exact idle native task'):
+                live.send(self.directory, task, 'key')
+            self.assertEqual(json.loads(path.read_text()), receipt)
+            self.assertEqual(live.read(self.directory)['current_request_id'], 'm')
+
+            api.cancellation_snapshot.return_value = target
+            sync = worker.sync_directory
+
+            def fail_retry_sync(p):
+                if p == path.parent:
+                    raise OSError('staged proof sync failed')
+                sync(p)
+
+            with (mock.patch.object(worker, 'sync_directory', side_effect=fail_retry_sync),
+                  self.assertRaisesRegex(OSError, 'staged proof sync failed')):
+                live.send(self.directory, task, 'key')
+            self.assertEqual(json.loads(path.read_text()), receipt)
+            api.dispatch.assert_not_called()
+
+            def dispatch(*args):
+                saved = json.loads(path.read_text())
+                self.assertEqual(saved['dispatch_status'], 'pending')
+                self.assertNotIn('staged_dispatch', saved)
+                self.assertEqual(live.read(self.directory)['pending_dispatch'], path.parent.name)
+
+            api.dispatch.side_effect = dispatch
+            self.assertEqual(live.send(self.directory, task, 'key')['request_id'], 'staged')
+            duplicate = live.send(self.directory, task, 'key')
+            self.assertTrue(duplicate['already_submitted'])
+            self.assertNotIn('staged_dispatch', duplicate)
+        api.stage.assert_called_once()
+        api.dispatch.assert_called_once_with('s', 'staged', payload)
+
+    def test_consuming_ready_receipt_failure_leaves_existing_no_replay_fence(self):
+        prior = {'session_id': 's', 'request_id': 'm', 'status': 'complete', 'native_status': 'idle', 'text': 'prior'}
+        api = mock.Mock()
+        api.snapshot.return_value = prior
+        api.stage.return_value = ('next', {})
+        atomic = live.atomic
+
+        def fail_after_consume(path, value):
+            ready = path.name == 'receipt.json' and value.get('stage_status') == 'staged'
+            consume = ready and 'staged_dispatch' not in value
+            atomic(path, value)
+            if consume:
+                raise OSError('consumed receipt visible before sync')
+
+        with (mock.patch.object(worker, 'STATE', self.root), mock.patch.object(live, 'ensure_server'),
+              mock.patch.object(live, 'client', return_value=api)):
+            worker.credit_save(False, None)
+            with (mock.patch.object(live, 'atomic', side_effect=fail_after_consume),
+                  self.assertRaisesRegex(OSError, 'visible before sync')):
+                live.send(self.directory, 'distinct', 'key')
+            self.assertEqual(live.read(self.directory)['current_request_id'], 'm')
+            with self.assertRaisesRegex(ValueError, 'uncertain native dispatch'):
+                live.send(self.directory, 'distinct', 'key')
+        api.stage.assert_called_once()
+        api.dispatch.assert_not_called()
     def test_controls_reject_starting_backend(self):
         from argparse import Namespace
         live.update(self.directory, server_lifecycle='starting')

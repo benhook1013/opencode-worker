@@ -98,7 +98,7 @@ class NativeClient:
         self.deadline = None
         self.idle_unfinished = {}
         self.restored_idle_requests = set()
-        self.non_idle_status_at = {}
+        self.idle_evidence_invalidated_at = {}
 
     def restore_idle_evidence(self, session_id, message_id, result):
         """Reuse request-specific stability only within the same boot clock epoch."""
@@ -114,7 +114,7 @@ class NativeClient:
                 and isinstance(evidence.get('signature'), str)
                 and isinstance(evidence.get('since'), (int, float))
                 and 0 <= evidence['since'] <= time.monotonic()
-                and evidence['since'] > self.non_idle_status_at.get(session_id, -1)):
+                and evidence['since'] > self.idle_evidence_invalidated_at.get(session_id, -1)):
             self.idle_unfinished[(session_id, message_id)] = (evidence['signature'], evidence['since'])
 
     def note_dispatch(self, session_id, message_id, acknowledged_at, error=None):
@@ -201,15 +201,22 @@ class NativeClient:
         return response['result']
 
     def cancellation_status(self, session_id, *, deadline):
-        status = self._cancellation_observation('status', session_id, deadline=deadline)['result']
+        try:
+            status = self._cancellation_observation('status', session_id, deadline=deadline)['result']
+        except (OSError, ValueError):
+            self._invalidate_session_idle_evidence(session_id)
+            raise
         if status != 'idle':
-            # This poll identifies only the session. Its activity breaks any idle
-            # interval in that session, including evidence restored after the poll.
-            self.non_idle_status_at[session_id] = time.monotonic()
-            for key in tuple(self.idle_unfinished):
-                if key[0] == session_id:
-                    del self.idle_unfinished[key]
+            self._invalidate_session_idle_evidence(session_id)
         return status
+
+    def _invalidate_session_idle_evidence(self, session_id):
+        # A status poll identifies only the session. Drop intervals that cannot
+        # establish continued idleness, including evidence restored later.
+        self.idle_evidence_invalidated_at[session_id] = time.monotonic()
+        for key in tuple(self.idle_unfinished):
+            if key[0] == session_id:
+                del self.idle_unfinished[key]
 
     def _cancellation_observation(self, operation, session_id, *, deadline=None, **context):
         # urllib's per-I/O timeouts cannot bound a trickling HTTP response.

@@ -620,6 +620,11 @@ class DispatchOutcomeTests(unittest.TestCase):
 
 
 class CancellationStatusTests(unittest.TestCase):
+    @staticmethod
+    def unfinished_history(_session, request):
+        return [{'info': {'id': request, 'role': 'user'}, 'parts': []},
+                {'info': {'id': request + '-assistant', 'role': 'assistant', 'parentID': request}, 'parts': []}]
+
     def child(self, status):
         child = mock.MagicMock()
         child.__enter__.return_value = child
@@ -633,11 +638,7 @@ class CancellationStatusTests(unittest.TestCase):
         observer = transport.NativeClient('http://127.0.0.1:1', 'fixture-only', '/fixture')
         clock = mock.Mock(return_value=100)
 
-        def unfinished_history(_session, request):
-            return [{'info': {'id': request, 'role': 'user'}, 'parts': []},
-                    {'info': {'id': request + '-assistant', 'role': 'assistant', 'parentID': request}, 'parts': []}]
-
-        with (mock.patch.object(transport.NativeClient, 'messages_since', side_effect=unfinished_history),
+        with (mock.patch.object(transport.NativeClient, 'messages_since', side_effect=self.unfinished_history),
               mock.patch.object(transport.NativeClient, 'questions', return_value=[]),
               mock.patch.object(transport.NativeClient, 'request', return_value={}),
               mock.patch.object(transport, 'boot_id', return_value='fixture-boot'),
@@ -669,6 +670,54 @@ class CancellationStatusTests(unittest.TestCase):
             api.restore_idle_evidence('session', 'newer', newer)
             self.assertEqual(api.snapshot('session', 'newer')['status'], 'incomplete')
             self.assertEqual(api.snapshot('session', 'request')['status'], 'incomplete')
+
+    def test_failed_status_restarts_idle_stability_for_the_polled_session(self):
+        for failure, error, message in (
+                ('child exit', ConnectionError, 'Native cancellation observation was unavailable'),
+                ('child timeout', TimeoutError, 'Native cancellation observation deadline expired'),
+                ('late idle result', TimeoutError, 'Native cancellation observation deadline expired')):
+            with self.subTest(failure=failure):
+                api = transport.NativeClient('http://127.0.0.1:1', 'fixture-only', '/fixture')
+                observer = transport.NativeClient('http://127.0.0.1:1', 'fixture-only', '/fixture')
+                child = self.child('idle')
+                clock = mock.Mock(return_value=100)
+
+                def late_result(*_args, **_kwargs):
+                    clock.return_value = 114
+                    return child.communicate.return_value
+
+                if failure == 'child exit':
+                    child.returncode = 1
+                elif failure == 'child timeout':
+                    child.poll.return_value = None
+                    child.communicate.side_effect = subprocess.TimeoutExpired('fixture', 1)
+                else:
+                    child.communicate.side_effect = late_result
+
+                with (mock.patch.object(transport.NativeClient, 'messages_since', side_effect=self.unfinished_history),
+                      mock.patch.object(transport.NativeClient, 'questions', return_value=[]),
+                      mock.patch.object(transport.NativeClient, 'request', return_value={}),
+                      mock.patch.object(transport, 'boot_id', return_value='fixture-boot'),
+                      mock.patch.object(transport.time, 'monotonic', clock),
+                      mock.patch.object(transport.subprocess, 'Popen', return_value=child)):
+                    old = api.snapshot('session', 'request')
+                    api.snapshot('session', 'another')
+                    api.snapshot('other-session', 'request')
+                    unseen = observer.snapshot('session', 'unseen')
+
+                    clock.return_value = 113
+                    with self.assertRaisesRegex(error, message):
+                        api.cancellation_status('session', deadline=114)
+                    self.assertEqual(child.kill.call_count, int(failure == 'child timeout'))
+
+                    clock.return_value = 115
+                    api.restore_idle_evidence('session', 'request', old)
+                    api.restore_idle_evidence('session', 'unseen', unseen)
+                    for request in ('request', 'another', 'unseen'):
+                        result = api.snapshot('session', request)
+                        self.assertEqual(result['status'], 'queued', request)
+                        self.assertEqual(result['idle_unfinished_evidence']['since'], 115)
+                    self.assertEqual(api.snapshot('other-session', 'request')['status'], 'incomplete')
 
     def test_status_passes_remaining_shutdown_budget_to_child(self):
         api = transport.NativeClient('http://127.0.0.1:1', 'fixture-only', '/fixture')
