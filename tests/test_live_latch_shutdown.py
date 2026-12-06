@@ -134,6 +134,58 @@ class LiveLatchShutdownTests(unittest.TestCase):
         self.assertEqual(json.loads(output.getvalue())['status'], 'stopped')
         self.assertIn('after native cleanup was confirmed: lost terminal observation', errors.getvalue())
 
+    def test_shutdown_does_not_signal_when_post_idle_snapshot_shows_activity(self):
+        for activity in ({'status': 'running', 'native_status': 'busy'},
+                         {'status': 'running', 'native_status': 'retry'},
+                         {'status': 'needs_input', 'native_status': 'idle', 'questions': [{'id': 'question'}]}):
+            with self.subTest(activity=activity):
+                api = mock.Mock()
+                api.abort.return_value = False
+                api.request.return_value = {'s': {'type': 'idle'}}
+                api.cancellation_snapshot.return_value = {'request_id': 'm', **activity}
+                with (mock.patch.object(live, 'client', return_value=api),
+                      mock.patch.object(live, 'signal_owned') as stopped,
+                      self.assertRaisesRegex(ValueError, 'cleanup not confirmed.*active work')):
+                    live.main(['shutdown', self.directory.name])
+                self.assertEqual(api.mock_calls, [mock.call.abort('s'), mock.call.request('GET', '/session/status'),
+                                                  mock.call.cancellation_snapshot('s', 'm')])
+                stopped.assert_not_called()
+                self.assertEqual(live.read(self.directory)['server_lifecycle'], 'running')
+
+    def test_shutdown_old_exit_does_not_clear_a_replacement_backend(self):
+        old = {'owner_pid': 12, 'owner_start_ticks': '100', 'owner_pgid': 12,
+               'native_server_pid': 13, 'native_server_start_ticks': '101', 'native_server_pgid': 13}
+        replacement = {'owner_pid': 24, 'owner_start_ticks': '200', 'owner_pgid': 24,
+                       'native_server_pid': 25, 'native_server_start_ticks': '201', 'native_server_pgid': 25}
+        for lifecycle, identity in (('starting', old), ('running', replacement), ('stopped', None)):
+            with self.subTest(lifecycle=lifecycle):
+                live.update(self.directory, server_lifecycle='running', **old)
+                api = mock.Mock()
+                api.abort.return_value = False
+                api.request.return_value = {'s': {'type': 'idle'}}
+                api.cancellation_snapshot.return_value = {'request_id': 'm', 'status': 'interrupted'}
+
+                def exited(meta):
+                    self.assertEqual(meta['native_server_pid'], old['native_server_pid'])
+                    if identity:
+                        live.update(self.directory, server_lifecycle=lifecycle, **identity)
+                    return True
+
+                with (mock.patch.object(live, 'client', return_value=api),
+                      mock.patch.object(live, 'signal_owned', return_value=True) as signalled,
+                      mock.patch.object(live, 'native_process_exited', side_effect=exited),
+                      contextlib.redirect_stdout(io.StringIO())):
+                    if identity:
+                        with self.assertRaisesRegex(ValueError, 'backend changed during shutdown'):
+                            live.main(['shutdown', self.directory.name])
+                    else:
+                        self.assertEqual(live.main(['shutdown', self.directory.name]), 0)
+                signalled.assert_called_once()
+                meta = live.read(self.directory)
+                self.assertEqual(meta['server_lifecycle'], lifecycle)
+                for key, value in (identity or {'owner_pid': None, 'native_server_pid': None}).items():
+                    self.assertEqual(meta[key], value)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -382,6 +382,123 @@ class ReviewRegressions(unittest.TestCase):
         self.assertEqual(live.read(self.directory)['request_cancellation'],
                          {'request_id': 'm', 'timeout_seconds': 2})
 
+    def test_timeout_attribution_retries_qualified_interruption_without_another_abort(self):
+        active = {'request_id': 'm', 'status': 'running', 'native_status': 'busy'}
+        queued = {'request_id': 'm', 'status': 'queued', 'native_status': 'idle'}
+        interrupted = {'request_id': 'm', 'status': 'interrupted', 'native_status': 'idle',
+                       'text': 'partial output', 'observed_at_ns': 10, 'observed_boot_id': 'boot'}
+        timeout = {'request_id': 'm', 'timeout_seconds': 2}
+        atomic = live.atomic
+        for source in ('abort_confirmation', 'concurrent_observer'):
+            with self.subTest(source=source):
+                live.update(self.directory, current_result=None, request_cancellation=None,
+                            timeout_seconds=2, submitted_at=time.time() - 5)
+                retry = {}
+                api = self.cancellation_api()
+                api.snapshot.side_effect = [queued, interrupted] if source == 'abort_confirmation' else [active]
+
+                def abort(session):
+                    if source == 'concurrent_observer':
+                        live.remember(self.directory, interrupted)
+                    return True
+
+                def fail_attribution(path, value):
+                    if path == self.directory / 'metadata.json' and value.get('request_cancellation') == timeout:
+                        raise OSError('attribution write failed before replace')
+                    return atomic(path, value)
+
+                api.abort.side_effect = abort
+                with (mock.patch.object(live, 'atomic', side_effect=fail_attribution),
+                      self.assertRaisesRegex(OSError, 'before replace')):
+                    live.enforce_timeout(self.directory, api, 's', timeout_retry=retry)
+                self.assertIsNone(live.read(self.directory)['request_cancellation'])
+
+                later = {**interrupted, 'observed_at_ns': 20}
+                live.reconcile_owner_snapshot(self.directory, api, 's', live.read(self.directory), later, None,
+                                              threading.Event(), timeout_retry=retry)
+                api.abort.assert_called_once_with('s')
+                self.assertEqual(api.snapshot.call_count, 2 if source == 'abort_confirmation' else 1)
+                self.assertEqual(retry, {})
+                meta = live.read(self.directory)
+                self.assertEqual(meta['request_cancellation'], timeout)
+                expected = {**later, **live.batch.timeout_diagnostic(2)}
+                self.assertEqual(meta['current_result'], expected)
+                self.assertEqual(json.loads((self.turn / 'status.json').read_text()), expected)
+
+    def test_timeout_attribution_retry_does_not_adopt_ambiguous_or_replaced_evidence(self):
+        queued = {'request_id': 'm', 'status': 'queued', 'native_status': 'idle'}
+        interrupted = {'request_id': 'm', 'status': 'interrupted', 'native_status': 'idle'}
+        atomic = live.atomic
+        for outcome in ('ambiguous', 'dispatch_unconfirmed', 'manual_won', 'turn_advanced'):
+            with self.subTest(outcome=outcome):
+                live.update(self.directory, current_result=None, request_cancellation=None,
+                            pending_timeout_cancellation=None, latest_turn=self.turn.name,
+                            pending_dispatch=self.turn.name if outcome == 'dispatch_unconfirmed' else None,
+                            timeout_seconds=2, submitted_at=time.time() - 5)
+                retry = {}
+                api = self.cancellation_api()
+                confirmation = OSError('unavailable') if outcome == 'ambiguous' else interrupted
+                api.snapshot.side_effect = [queued, confirmation]
+                api.abort.return_value = True
+
+                def fail_attribution(path, value):
+                    if path == self.directory / 'metadata.json':
+                        raise OSError('attribution write failed before replace')
+                    return atomic(path, value)
+
+                with (mock.patch.object(live, 'atomic', side_effect=fail_attribution),
+                      self.assertRaisesRegex(OSError, 'before replace')):
+                    live.enforce_timeout(self.directory, api, 's', timeout_retry=retry)
+                self.assertEqual(bool(retry), outcome in {'manual_won', 'turn_advanced'})
+                if outcome == 'manual_won':
+                    live.update(self.directory, request_cancellation={'request_id': 'm', 'timeout_seconds': None})
+                live.remember(self.directory, interrupted)
+                if outcome == 'turn_advanced':
+                    live.update(self.directory, latest_turn='replacement', submitted_at=time.time())
+                live.enforce_timeout(self.directory, api, 's', timeout_retry=retry)
+
+                self.assertEqual(retry, {})
+                api.abort.assert_called_once_with('s')
+                self.assertEqual(live.read(self.directory)['current_result'], interrupted)
+                self.assertIsNone((live.read(self.directory).get('request_cancellation') or {}).get('timeout_seconds'))
+
+    def test_deadline_rechecks_grace_only_idle_but_preserves_request_attributed_failure(self):
+        grace = {'request_id': 'm', 'status': 'incomplete', 'native_status': 'idle',
+                 'incomplete_reason': 'dispatched_without_execution'}
+        active = {'request_id': 'm', 'status': 'running', 'native_status': 'busy', 'execution_observed': True}
+        timeout = {'request_id': 'm', 'timeout_seconds': 2}
+        live.update(self.directory, timeout_seconds=2, submitted_at=time.time() - 5,
+                    pending_timeout_cancellation=timeout)
+        api = self.cancellation_api()
+        api.snapshot.side_effect = [grace, active]
+        api.abort.return_value = True
+
+        live.enforce_timeout(self.directory, api, 's')
+        api.abort.assert_not_called()
+        self.assertEqual(live.read(self.directory)['pending_timeout_cancellation'], timeout)
+        self.assertEqual(live.read(self.directory)['current_result'], grace)
+        live.enforce_timeout(self.directory, api, 's')
+        api.abort.assert_called_once_with('s')
+        live.remember(self.directory, active)
+        self.assertEqual(live.read(self.directory)['current_result'], active)
+        self.assertEqual(live.read(self.directory)['request_cancellation'], timeout)
+
+        starting_execution = {**active, 'status': 'queued', 'native_status': 'idle'}
+        live.remember(self.directory, grace)
+        live.remember(self.directory, starting_execution)
+        self.assertEqual(live.read(self.directory)['current_result'], starting_execution)
+
+        error = {**grace, 'error': {'name': 'UnknownModel'},
+                 'error_attribution': 'explicit_message_id'}
+        live.update(self.directory, request_cancellation=None, pending_timeout_cancellation=timeout)
+        live.remember(self.directory, error)
+        live.remember(self.directory, active)
+        api.reset_mock()
+        live.enforce_timeout(self.directory, api, 's')
+        self.assertEqual(api.mock_calls, [])
+        self.assertEqual(live.read(self.directory)['current_result'], error)
+        self.assertIsNone(live.read(self.directory)['pending_timeout_cancellation'])
+
     def test_timeout_retries_after_queued_idle_ack_and_attributes_when_running(self):
         live.update(self.directory, timeout_seconds=2, submitted_at=time.time() - 5)
         api = self.cancellation_api()
