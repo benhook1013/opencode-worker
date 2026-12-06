@@ -20,7 +20,7 @@ import uuid
 from urllib.error import URLError
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import worker as batch
-from native_transport import NativeClient, REQUEST_MARKER, live_settings, snapshot_due
+from native_transport import NativeClient, REQUEST_MARKER, boot_id, live_settings, snapshot_due
 
 ROOT = Path(__file__).resolve().parent
 SHELL_PLUGIN = ROOT / 'command_environment.js'
@@ -194,6 +194,14 @@ def provisional_partial_result(result):
     return provisional_idle_result(result) and bool(result.get('text'))
 
 
+def preserve_provisional_partial_text(prior, result, session):
+    if (prior.get('request_id') == result['request_id']
+            and prior.get('session_id', session) == result.get('session_id', session)
+            and provisional_partial_result(prior) and provisional_idle_result(result) and not result.get('text')):
+        return {**result, 'text': prior['text']}
+    return result
+
+
 def definitive_result(result):
     return result.get('status') in TERMINAL and not provisional_idle_result(result)
 
@@ -274,21 +282,39 @@ def write_status_projection(turn, result, *, required=False, report_failure=Fals
         # Metadata is authoritative; a later status read can repair this projection.
 
 
+def timeout_active_conflicts_with_interruption(active, idle, meta):
+    request, session = meta.get('current_request_id'), meta.get('session_id')
+    if (not active or not request or not session
+            or active.get('request_id') != request or idle.get('request_id') != request
+            or active.get('session_id', session) != session or idle.get('session_id', session) != session
+            or active.get('status') not in {'running', 'interrupted'}
+            or active.get('native_status') not in {'busy', 'retry'}
+            or idle.get('status') != 'interrupted' or not settled_deadline_result(idle)):
+        return False
+    # The finishing stamp is taken after the status read. Only a disjoint,
+    # demonstrably later complete idle observation can supersede active work.
+    active_boot, idle_boot = active.get('observed_boot_id'), idle.get('observed_boot_id')
+    if not active_boot and not idle_boot and all(
+            result.get('observed_at_ns') is None for result in (active, idle)):
+        # Preserve legacy unstamped running→terminal settlement, but do not
+        # discard an explicitly observed, still-busy interruption.
+        return active['status'] == 'interrupted'
+    if active_boot and idle_boot and active_boot != idle_boot:
+        return idle_boot != boot_id()  # A fresh idle result can settle evidence from a previous boot.
+    return overlapping_observations(active, idle) or not older_observation(idle, active)
+
+
 def commit_retained_timeout(directory, meta, *, discard_pending=False, report_projection_failure=False,
                             active_observation=None):
     # Caller holds metadata.lock. The retained text has already been written.
     retained = meta.get('current_result') or {}
-    if (active_observation and active_observation['status'] == 'running'
-            and not meta.get('pending_dispatch') and settled_deadline_result(retained)
-            and retained.get('status') == 'interrupted'
-            and retained.get('request_id') == meta.get('current_request_id')
-            and retained.get('session_id', meta.get('session_id')) == meta.get('session_id')
-            and older_observation(active_observation, retained)):
-        # Replace the older idle observation in the same write as the pending ACK.
+    conflict = timeout_active_conflicts_with_interruption(active_observation, retained, meta)
+    if conflict and not meta.get('pending_dispatch'):
+        # Persist active evidence atomically with the ACK, before projections.
         persist_result(directory, meta, active_observation, report_projection_failure=True)
         return
-    if (not active_observation or active_observation['status'] != 'interrupted'
-            or older_observation(retained, active_observation)):
+    if not conflict and (not active_observation or active_observation['status'] != 'interrupted'
+                         or older_observation(retained, active_observation)):
         reconcile_pending_timeout(meta, retained)
     if discard_pending:
         meta['pending_timeout_cancellation'] = None
@@ -363,7 +389,8 @@ def reconcile_timeout_before_manual_abort(directory, api, session, request_id):
                 return
             retained = latest.get('current_result') or {}
             if (observed.get('request_id') == request_id and observed.get('session_id', session) == session
-                    and observed.get('status') == 'interrupted' and settled_deadline_result(observed)):
+                    and observed.get('status') == 'interrupted' and settled_deadline_result(observed)
+                    and not timeout_active_conflicts_with_interruption(retained, observed, latest)):
                 recover_manual_dispatch(directory, latest, observed)
                 if not latest.get('pending_dispatch'):
                     if not older_observation(retained, observed):
@@ -547,7 +574,8 @@ def cancel_request(directory, api, session, meta, timeout_seconds=None, *,
             if timeout_retry is not None and timeout_retry.evidence:
                 retained = latest.get('current_result') or {}
                 active_supersedes_retained = active_interruption is not None and (
-                    active_interruption['status'] == 'interrupted' or older_observation(active_interruption, retained))
+                    active_interruption['status'] == 'interrupted' or older_observation(active_interruption, retained)
+                    or timeout_active_conflicts_with_interruption(active_interruption, retained, latest))
                 if (not active_supersedes_retained and retained.get('request_id') == request_id
                         and retained.get('session_id', session) == session and retained.get('status') == 'interrupted' and settled_deadline_result(retained)
                         and (interrupted is None or older_observation(retained, interrupted))
@@ -965,13 +993,14 @@ def remember(directory, result, *, report_projection_failure=False, timeout_retr
                     return True
                 if prior.get('status') == 'interrupted' and settled_deadline_result(prior) and older_observation(prior, result):
                     result = prior
+        pending = meta.get('pending_timeout_cancellation') or {}
+        if (pending.get('request_id') == result['request_id']
+                and timeout_active_conflicts_with_interruption(prior, result, meta)):
+            return False
         if older_observation(prior, result) and not (
                 timeout_retry and idle_observation_overlaps_interruption(prior, result)):
             return False
-        if (prior.get('request_id') == result['request_id'] and prior.get('session_id', meta.get('session_id'))
-                == result.get('session_id', meta.get('session_id')) and provisional_partial_result(prior)
-                and provisional_idle_result(result) and not result.get('text')):
-            result = {**result, 'text': prior['text']}
+        result = preserve_provisional_partial_text(prior, result, meta.get('session_id'))
         provisional = provisional_idle_result(prior)
         pending_question = result.get('status') == 'needs_input' and result.get('questions')
         resumed = (result.get('native_status') == 'busy' or result.get('status') == 'running'
@@ -1448,7 +1477,8 @@ def _send(directory, task, submission_id=None, *, staged=None):
             with locked(directory / 'metadata.lock'):
                 if current is not None:
                     repair_terminal_projection(directory, meta, required=True, observed=current, metadata_locked=True)
-                prior_outcome = result_outcome(read(directory).get('current_result') or {})
+                prior_result = read(directory).get('current_result') or {}
+                prior_outcome = result_outcome(prior_result)
                 if retry_path:
                     batch.sync_directory(turn)
                 else:
@@ -1459,6 +1489,7 @@ def _send(directory, task, submission_id=None, *, staged=None):
                 receipt = retry_receipt
                 # Keep network reads outside metadata.lock and after the local durability work.
                 fresh_prior = observe_staged_retry(api, meta['session_id'], meta['current_request_id'], message)
+                fresh_prior = preserve_provisional_partial_text(prior_result, fresh_prior, meta['session_id'])
             else:
                 message, payload = api.stage(meta['session_id'], task, meta['model'], meta['reasoning'])
                 receipt = {'request_id': message, 'session_id': meta['session_id'], 'submission_id': submission_id,
@@ -1651,7 +1682,7 @@ def await_timeout_receipt(directory, result, saved):
                 latest = read(directory)
                 if any(latest.get(key) != saved.get(key) for key in cursor):
                     break
-                result = newer_definitive_wait_result(result, latest) or result
+                result = newer_receipt_grace_result(result, latest) or result
                 pending = has_pending_timeout_receipt(latest)
                 saw_pending = saw_pending or pending
                 if not unsettled_interruption(result, latest) or not (pending or timeout_receipt_occupied(directory)):
@@ -1662,16 +1693,18 @@ def await_timeout_receipt(directory, result, saved):
         latest = read(directory)
     if any(latest.get(key) != saved.get(key) for key in cursor):
         return superseded_wait_result(result['request_id'], latest), latest
-    result = newer_definitive_wait_result(result, latest) or result
+    result = newer_receipt_grace_result(result, latest) or result
     if unsettled_interruption(result, latest) and (
             not saw_pending or has_pending_timeout_receipt(latest) or timeout_receipt_occupied(directory)):
         result = {**result, 'timeout_attribution_unresolved': True}
     return result, latest
 
 
-def newer_definitive_wait_result(result, meta):
+def newer_receipt_grace_result(result, meta):
     retained = meta.get('current_result') or {}
-    if ((settled_deadline_result(retained) or retained.get('status') == 'interrupted')
+    # Newer exact running evidence invalidates a captured interruption;
+    # the outer waiter keeps observing the same request.
+    if ((settled_deadline_result(retained) or retained.get('status') in {'running', 'interrupted'})
             and newer_retained_observation(retained, result, meta)):
         return retained
 

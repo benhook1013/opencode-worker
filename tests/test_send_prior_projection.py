@@ -100,6 +100,15 @@ class SendPriorProjectionTest(unittest.TestCase):
                     api.dispatch.assert_not_called()
                     self.assertEqual(json.loads(receipt_path.read_text()), receipt)
                     api.message_absent.return_value = True
+                    # An empty snapshot of the same provisional result must not erase
+                    # retained partial text, but genuinely changed terminal evidence
+                    # still blocks retry and leaves the prepared receipt intact.
+                    api.cancellation_snapshot.return_value = {**prior, 'text': 'different partial'}
+                    with self.assertRaisesRegex(ValueError, 'Prior request changed during staging'):
+                        live.send(directory, task, 'key')
+                    api.dispatch.assert_not_called()
+                    self.assertEqual(json.loads(receipt_path.read_text()), receipt)
+                    api.cancellation_snapshot.return_value = {**prior, 'text': ''}
                 self.assertEqual(live.send(directory, task, 'key')['request_id'], 'next')
                 api.stage.assert_called_once()
                 api.dispatch.assert_called_once_with('s', 'next', payload)

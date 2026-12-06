@@ -822,7 +822,8 @@ class ReviewRegressions(unittest.TestCase):
         retry = live.TimeoutReceiptRetry(self.directory)
         self.addCleanup(retry.close)
         api = mock.Mock()
-        api.cancellation_snapshot.side_effect = [running, busy]
+        rechecked_busy = {**busy, 'observed_at_ns': 25}
+        api.cancellation_snapshot.side_effect = [running, busy, rechecked_busy]
 
         def abort(session):
             live.remember(self.directory, older_idle)
@@ -836,11 +837,12 @@ class ReviewRegressions(unittest.TestCase):
         self.assertEqual(retry.evidence['active_interruption'], busy)
         live.enforce_timeout(self.directory, api, 's', timeout_retry=retry)
         meta = live.read(self.directory)
+        self.assertEqual(meta['current_result'], rechecked_busy)
         self.assertIsNone(meta.get('request_cancellation'))
         self.assertEqual(meta['pending_timeout_cancellation'], {'request_id': 'm', 'timeout_seconds': 2})
         live.remember(self.directory, {**older_idle, 'observed_at_ns': 30})
         self.assertEqual(live.read(self.directory)['current_result']['reason'], 'timeout')
-        api.abort.assert_called_once_with('s')
+        self.assertEqual(api.abort.call_args_list, [mock.call('s'), mock.call('s')])
 
     def test_terminal_assistant_while_native_active_still_gets_unattributed_deadline_abort(self):
         timeout = {'request_id': 'm', 'timeout_seconds': 2}
