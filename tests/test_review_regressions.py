@@ -166,6 +166,36 @@ class ReviewRegressions(unittest.TestCase):
         live.update(self.directory, current_request_id='next')
         self.assertEqual(live.wait_result(self.directory, stale, 'm')['status'], 'superseded')
 
+    def test_newer_provisional_idle_does_not_replace_timeout_interruption_in_status_or_wait(self):
+        interrupted = {'session_id': 's', 'request_id': 'm', 'status': 'interrupted', 'native_status': 'idle',
+                       'observation_started_at_ns': 20, 'observed_at_ns': 30, 'observed_boot_id': 'boot',
+                       'text': 'partial output', 'error': {'name': 'MessageAbortedError'}}
+        provisional = {'session_id': 's', 'request_id': 'm', 'status': 'incomplete', 'native_status': 'idle',
+                       'observation_started_at_ns': 10, 'observed_at_ns': 40, 'observed_boot_id': 'boot',
+                       'incomplete_reason': 'dispatched_without_execution', 'text': ''}
+        live.update(self.directory, request_cancellation={'request_id': 'm', 'timeout_seconds': 2})
+        live.remember(self.directory, interrupted)
+        expected = {**interrupted, **worker.timeout_diagnostic(2)}
+        api = mock.Mock()
+        api.snapshot.return_value = provisional
+        with (mock.patch.object(live, 'client', return_value=api), mock.patch.object(worker, 'STATE', self.root),
+              contextlib.redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(live.status(self.directory)['reason'], 'timeout')
+            self.assertEqual(live.wait_result(self.directory, provisional, 'm')['status'], 'interrupted')
+            self.assertEqual(live.main(['wait', self.directory.name]), 124)
+        result = json.loads(output.getvalue())
+        self.assertEqual(result['text'], interrupted['text'])
+        self.assertEqual(result['error'], interrupted['error'])
+        self.assertEqual(result['reason'], 'timeout')
+        self.assertEqual(live.read(self.directory)['current_result'], expected)
+        self.assertEqual(json.loads((self.turn / 'status.json').read_text()), expected)
+        self.assertEqual((self.turn / 'result.txt').read_text(), interrupted['text'])
+        for field in ('session_id', 'request_id', 'observed_boot_id'):
+            self.assertFalse(live.remember(self.directory, {**provisional, field: 'other'}))
+        complete = {**interrupted, 'status': 'complete', 'text': 'definitive result', 'observed_at_ns': 50}
+        self.assertTrue(live.remember(self.directory, complete))
+        self.assertEqual(live.wait_result(self.directory, provisional, 'm')['text'], complete['text'])
+
     def test_wait_releases_control_while_owner_settles_receipt_or_cursor_advances(self):
         interrupted = {'session_id': 's', 'request_id': 'm', 'status': 'interrupted',
                        'native_status': 'idle', 'text': 'native partial', 'error': 'native interruption'}
@@ -397,6 +427,62 @@ class ReviewRegressions(unittest.TestCase):
                 self.assertEqual(meta['pending_timeout_cancellation'], pending)
                 self.assertNotIn('controls_pending', meta)
                 self.assertEqual(settings.read_text(), 'original settings')
+
+    def test_controls_require_durable_timeout_projection_before_signal_or_settings(self):
+        from argparse import Namespace
+        args = Namespace(timeout=0, long_context=None, context_window=None, model_output_limit=None)
+        interrupted = {'request_id': 'm', 'status': 'interrupted', 'native_status': 'idle',
+                       'questions': [], 'text': 'retained text'}
+        timeout = {'request_id': 'm', 'timeout_seconds': 2}
+        expected = {**interrupted, **worker.timeout_diagnostic(2)}
+        status_file = self.turn / 'status.json'
+        settings = self.directory / 'settings.json'
+        original_settings = '{"agent":{"worker":{"prompt":"original"}}}'
+        api = mock.Mock()
+        api.snapshot.return_value = {**interrupted, 'status': 'incomplete', 'text': '',
+                                     'incomplete_reason': 'dispatched_without_execution'}
+        atomic = live.atomic
+
+        def refuse_status_projection(path, value):
+            if path == status_file:
+                raise OSError('status replace unavailable')
+            atomic(path, value)
+
+        def signal_after_receipt(*args):
+            self.assertEqual(json.loads(status_file.read_text()), expected)
+            live.update(self.directory, server_lifecycle='stopped')
+            return True
+
+        for lifecycle in ('running', 'stopped'):
+            with self.subTest(lifecycle=lifecycle):
+                settings.write_text(original_settings)
+                live.update(self.directory, allow_write=False, request_cancellation=timeout,
+                            timeout_seconds=2, server_lifecycle=lifecycle, current_result=None)
+                live.remember(self.directory, interrupted)
+                live.atomic(status_file, interrupted)
+                with (mock.patch.object(live, 'client', return_value=api),
+                      mock.patch.object(live, 'signal_owned', side_effect=signal_after_receipt) as signal,
+                      mock.patch.object(worker, 'config', return_value={'agent': {'worker': {}}}) as config,
+                      mock.patch.object(live, 'live_settings', side_effect=lambda config, **kwargs: config)):
+                    with (mock.patch.object(live, 'atomic', side_effect=refuse_status_projection),
+                          self.assertRaisesRegex(ValueError, 'controls were not changed.*status replace unavailable')):
+                        live.configure_idle(self.directory, args)
+                    signal.assert_not_called()
+                    config.assert_not_called()
+                    live.atomic(status_file, expected)
+                    with (mock.patch.object(worker, 'sync_directory', side_effect=OSError('turn sync failed')) as sync,
+                          self.assertRaisesRegex(ValueError, 'controls were not changed.*turn sync failed')):
+                        live.configure_idle(self.directory, args)
+                    sync.assert_called_once_with(self.turn)
+                    signal.assert_not_called()
+                    config.assert_not_called()
+                    self.assertEqual(settings.read_text(), original_settings)
+                    self.assertEqual(live.read(self.directory)['timeout_seconds'], 2)
+                    self.assertFalse(live.read(self.directory).get('controls_pending'))
+                    live.configure_idle(self.directory, args)
+                    self.assertEqual(signal.call_count, int(lifecycle == 'running'))
+                    config.assert_called_once()
+                    self.assertIsNone(live.read(self.directory)['timeout_seconds'])
 
     def test_idle_timer_restarts_for_new_request_without_observed_activity(self):
         live.update(self.directory, idle_reap_seconds=30)
@@ -2055,6 +2141,45 @@ class ReviewRegressions(unittest.TestCase):
         with mock.patch.object(api, 'messages_since', return_value=messages), mock.patch.object(api, 'questions', return_value=[]), mock.patch.object(api, 'request', return_value={}), mock.patch.object(transport.time, 'monotonic', return_value=11):
             self.assertEqual(api.snapshot('s', 'm')['incomplete_reason'], 'idle_unfinished_assistant')
 
+    def test_failed_bounded_snapshot_invalidates_only_its_idle_stability_clock(self):
+        messages = [{'info': {'id': 'm', 'role': 'user'}, 'parts': []},
+                    {'info': {'id': 'n', 'role': 'assistant', 'parentID': 'm'}, 'parts': []}]
+        for failure in ('child failure', 'late response'):
+            with self.subTest(failure=failure):
+                api = transport.NativeClient('http://127.0.0.1:1', 'fixture', '/tmp')
+                neighbor = ('s', 'other')
+                api.idle_unfinished[neighbor] = ('neighbor signature', 0)
+                with (mock.patch.object(api, 'messages_since', return_value=messages),
+                      mock.patch.object(api, 'questions', return_value=[]),
+                      mock.patch.object(api, 'request', return_value={}),
+                      mock.patch.object(transport, 'boot_id', return_value='boot'),
+                      mock.patch.object(transport.time, 'monotonic', return_value=0)):
+                    old = api.snapshot('s', 'm')
+                    stale = api.idle_unfinished[('s', 'm')]
+                    child = mock.MagicMock()
+                    child.__enter__.return_value = child
+                    child.poll.return_value = 0
+                    child.returncode = int(failure == 'child failure')
+                    child.communicate.return_value = (json.dumps({'idle': list(stale), 'result': old}).encode(), None)
+                    with (mock.patch.object(transport.subprocess, 'Popen', return_value=child),
+                          mock.patch.object(transport.time, 'monotonic', side_effect=[15, 15, 16]),
+                          self.assertRaises(TimeoutError if failure == 'late response' else ConnectionError)):
+                        api.cancellation_snapshot('s', 'm')
+                    self.assertNotIn(('s', 'm'), api.idle_unfinished)
+                    self.assertEqual(api.idle_unfinished[neighbor], ('neighbor signature', 0))
+                    with mock.patch.object(transport.time, 'monotonic', return_value=20):
+                        api.restore_idle_evidence('s', 'm', old)
+                        self.assertNotIn(('s', 'm'), api.idle_unfinished)
+                        fresh = api.snapshot('s', 'm')
+                        self.assertEqual(fresh['status'], 'queued')
+                        self.assertEqual(fresh['idle_unfinished_evidence']['since'], 20)
+                    with mock.patch.object(transport.time, 'monotonic', return_value=31):
+                        self.assertEqual(api.snapshot('s', 'm')['incomplete_reason'], 'idle_unfinished_assistant')
+                    # A subsequent successful child observation can write back fresh evidence.
+                    with mock.patch.object(api, '_cancellation_observation', return_value={'result': fresh, 'idle': ['fresh', 32]}):
+                        self.assertEqual(api.cancellation_snapshot('s', 'm'), fresh)
+                    self.assertEqual(api.idle_unfinished[('s', 'm')], ('fresh', 32))
+
     def test_bin_symlink_to_runtime_is_rejected(self):
         source = self.root / 'source'
         (source / 'runtime').mkdir(parents=True)
@@ -2392,6 +2517,24 @@ class ReviewRegressions(unittest.TestCase):
         api.abort.assert_called_once_with('s')
         self.assertIsNone(live.read(self.directory).get('manual_abort_uncertain'))
 
+    def test_untimed_followup_abort_ignores_retired_timeout_claim_inode(self):
+        retry = live.TimeoutReceiptRetry(self.directory)
+        live.update(self.directory, timeout_seconds=2)
+        retry.prepare()
+        next_turn = self.directory / 'turn-next'
+        next_turn.mkdir()
+        live.update(self.directory, current_request_id='next', latest_turn=next_turn.name, timeout_seconds=None,
+                    request_cancellation={'request_id': 'm', 'timeout_seconds': 2})
+        api = mock.Mock()
+        api.abort.return_value = False
+        with (live.locked(self.directory / 'control.lock'),
+              mock.patch.object(worker, 'sync_directory', side_effect=OSError('irrelevant sync failed')) as sync):
+            live.cancel_request(self.directory, api, 's', live.read(self.directory))
+        sync.assert_not_called()
+        api.abort.assert_called_once_with('s')
+        self.assertTrue(retry.path.exists())
+        self.assertIsNone(live.read(self.directory).get('manual_abort_uncertain'))
+
     def test_ambiguous_manual_abort_never_becomes_a_later_timeout(self):
         busy = {'request_id': 'm', 'status': 'running', 'native_status': 'busy'}
         interrupted = {'request_id': 'm', 'status': 'interrupted', 'native_status': 'idle'}
@@ -2434,6 +2577,35 @@ class ReviewRegressions(unittest.TestCase):
             live.cancel_request(self.directory, api, 's', live.read(self.directory))
         self.assertIsNone(live.read(self.directory)['manual_abort_uncertain'])
         self.assertIsNone(live.read(self.directory).get('request_cancellation'))
+
+    def test_manual_abort_grace_only_idle_clears_own_marker_on_confirmed_cursor(self):
+        grace = {'session_id': 's', 'request_id': 'm', 'status': 'incomplete', 'native_status': 'idle',
+                 'incomplete_reason': 'dispatched_without_execution', 'execution_observed': False, 'questions': []}
+        for label, change in (
+                ('confirmed', {}), ('earlier marker', {}), ('unconfirmed', {}),
+                ('execution', {'execution_observed': True}), ('pending question', {'questions': ['input']}),
+                ('other reason', {'incomplete_reason': 'idle_unfinished_assistant'}),
+                ('wrong session', {'session_id': 'other'}), ('error', {'error': {'name': 'NativeError'}})):
+            with self.subTest(label=label):
+                live.update(self.directory, timeout_seconds=2, submitted_at=time.time() - 5,
+                            manual_abort_uncertain='m' if label == 'earlier marker' else None,
+                            pending_dispatch=self.turn.name if label == 'unconfirmed' else None)
+                api = mock.Mock()
+                api.abort.return_value = True
+                api.cancellation_snapshot.return_value = {**grace, **change}
+                with live.locked(self.directory / 'control.lock'):
+                    live.cancel_request(self.directory, api, 's', live.read(self.directory))
+                self.assertEqual(live.read(self.directory)['manual_abort_uncertain'],
+                                 None if label == 'confirmed' else 'm')
+                api.abort.assert_called_once_with('s')
+                if label == 'confirmed':
+                    api.cancellation_snapshot.return_value = {**grace, 'status': 'running', 'native_status': 'busy',
+                                                             'execution_observed': True}
+                    live.enforce_timeout(self.directory, api, 's')
+                    live.remember(self.directory, {**grace, 'status': 'interrupted', 'text': 'partial'})
+                    self.assertEqual(api.abort.call_count, 2)
+                    self.assertEqual(live.read(self.directory)['current_result']['reason'], 'timeout')
+                    live.update(self.directory, request_cancellation=None, current_result=None)
 
     def test_manual_abort_refusal_clears_only_uncertainty_created_for_its_own_attempt(self):
         refusal = ConnectionRefusedError('connect refused')

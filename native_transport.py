@@ -185,8 +185,13 @@ class NativeClient:
 
     def cancellation_snapshot(self, session_id, message_id):
         key = (session_id, message_id)
-        response = self._cancellation_observation('snapshot', session_id,
-            message_id=message_id, dispatch=self.dispatch_context.get(key), idle=self.idle_unfinished.get(key))
+        try:
+            response = self._cancellation_observation('snapshot', session_id,
+                message_id=message_id, dispatch=self.dispatch_context.get(key), idle=self.idle_unfinished.get(key))
+        except (OSError, ValueError):
+            self.idle_unfinished.pop(key, None)
+            self.restored_idle_requests.add(key)
+            raise
         if response['idle'] is None:
             self.idle_unfinished.pop(key, None)
         else:
