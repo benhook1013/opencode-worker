@@ -245,11 +245,9 @@ class LiveLatchShutdownTests(unittest.TestCase):
                         with self.assertRaisesRegex(ValueError, 'no task was staged'):
                             live.send(self.directory, 'new task', f'new-{state}')
                         api.stage.assert_not_called()
-                    self.assertEqual(live.status(self.directory)['text'], result['text'])
-                    self.assertEqual(result_text.read_text(), result['text'])
-                    self.assertEqual(json.loads(status_path.read_text()), result)
                     api.stage.return_value = (f'next-{state}', {})
                     self.assertEqual(live.send(self.directory, 'new task', f'new-{state}')['request_id'], f'next-{state}')
+                    self.assertEqual(result_text.read_text(), result['text'])
                     self.assertEqual(json.loads(status_path.read_text()), result)
                     self.assertEqual(live.read(self.directory)['current_request_id'], f'next-{state}')
                 # The other subtest starts with the same original worker cursor.
@@ -468,15 +466,18 @@ class LiveLatchShutdownTests(unittest.TestCase):
         def replace_on_launch_lock(path, **kwargs):
             with lock(path, **kwargs):
                 if path.name == 'launch.lock':
-                    live.update(self.directory, server_lifecycle='starting', current_request_id='replacement')
+                    live.update(self.directory, current_request_id='replacement')
                 yield
 
         with (mock.patch.object(live, 'locked', side_effect=replace_on_launch_lock),
               mock.patch.object(live, 'client') as client,
+              mock.patch.object(live, 'recover_manual_dispatch') as recover,
               self.assertRaisesRegex(ValueError, 'backend changed before stopped cancellation')):
             live.main(['cancel', self.directory.name])
         client.assert_not_called()
+        recover.assert_not_called()
         meta = live.read(self.directory)
+        self.assertEqual(meta['server_lifecycle'], 'stopped')
         self.assertEqual(meta['current_request_id'], 'replacement')
         self.assertEqual(meta['pending_timeout_cancellation'], pending)
 
@@ -515,6 +516,30 @@ class LiveLatchShutdownTests(unittest.TestCase):
                 self.assertEqual(latest['current_result'], retained)
                 self.assertEqual(latest['server_lifecycle'], 'stopped' if outcome == 'success' else 'running')
                 self.assertEqual((self.turn / 'result.txt').read_text(), 'retained')
+
+    def test_orphan_signal_delivery_without_exit_confirmation_keeps_backend_running(self):
+        retained = {'request_id': 'm', 'status': 'incomplete', 'native_status': 'idle',
+                    'incomplete_reason': 'dispatched_without_execution', 'text': 'retained'}
+        live.remember(self.directory, retained)
+        live.update(self.directory, server_lifecycle='running',
+                    owner_pid=12, owner_start_ticks='100', owner_pgid=12,
+                    native_server_pid=13, native_server_start_ticks='101', native_server_pgid=13)
+        api = mock.Mock()
+        api.cancellation_snapshot.return_value = {'session_id': 's', **retained}
+        before = live.read(self.directory)
+        with (mock.patch.object(live, 'client', return_value=api),
+              mock.patch.object(live, 'recorded_process_exited', return_value=True),
+              mock.patch.object(live, 'native_process_exited', return_value=False) as exited,
+              mock.patch.object(live, 'signal_owned', return_value=True) as signalled,
+              mock.patch.object(live.time, 'monotonic', side_effect=[100, 109, 110]),
+              mock.patch.object(live.time, 'sleep') as sleep,
+              self.assertRaisesRegex(ValueError, 'Backend shutdown not confirmed')):
+            live.main(['shutdown', self.directory.name, '--orphan'])
+        signalled.assert_called_once_with(before, 'native_server', live.signal.SIGTERM)
+        self.assertEqual(exited.call_args_list, [mock.call(before), mock.call(before)])
+        sleep.assert_called_once_with(0.05)
+        self.assertEqual(live.read(self.directory), before)
+        self.assertEqual((self.turn / 'result.txt').read_text(), 'retained')
 
     def test_orphan_shutdown_keeps_useful_partial_or_preserves_stronger_terminal_result(self):
         partial = {'session_id': 's', 'request_id': 'm', 'status': 'incomplete',
@@ -744,14 +769,15 @@ class LiveLatchShutdownTests(unittest.TestCase):
                 signal.assert_not_called()
                 self.assertIsNone(live.read(self.directory).get('current_result'))
 
-    def test_orphan_shutdown_rejects_activity_overlapping_the_idle_read(self):
+    def test_orphan_shutdown_rejects_activity_during_or_after_the_idle_read(self):
         idle = {'session_id': 's', 'request_id': 'm', 'status': 'incomplete', 'native_status': 'idle',
                 'incomplete_reason': 'idle_unfinished_assistant', 'text': 'partial',
                 'observed_boot_id': 'boot', 'observation_started_at_ns': 25, 'observed_at_ns': 40}
-        for intersects in (True, False):
-            with self.subTest(intersects=intersects):
+        for started, observed, reject in ((10, 30, True), (10, 20, False),
+                                          (10, 25, True), (41, 50, True)):
+            with self.subTest(started=started, observed=observed):
                 active = {**idle, 'status': 'running', 'native_status': 'busy',
-                          'observation_started_at_ns': 10, 'observed_at_ns': 30 if intersects else 20}
+                          'observation_started_at_ns': started, 'observed_at_ns': observed}
                 live.update(self.directory, current_result=active, server_lifecycle='running',
                             owner_pid=12, owner_start_ticks='100', owner_pgid=12,
                             native_server_pid=13, native_server_start_ticks='101', native_server_pgid=13)
@@ -762,14 +788,14 @@ class LiveLatchShutdownTests(unittest.TestCase):
                       mock.patch.object(live, 'native_process_exited', return_value=True),
                       mock.patch.object(live, 'signal_owned', return_value=True) as signal,
                       contextlib.redirect_stdout(io.StringIO())):
-                    if intersects:
+                    if reject:
                         with self.assertRaisesRegex(ValueError, 'activity was retained during or after'):
                             live.main(['shutdown', self.directory.name, '--orphan'])
                         signal.assert_not_called()
                     else:
                         self.assertEqual(live.main(['shutdown', self.directory.name, '--orphan']), 0)
                         signal.assert_called_once()
-                self.assertEqual(live.read(self.directory)['current_result'], active if intersects else idle)
+                self.assertEqual(live.read(self.directory)['current_result'], active if reject else idle)
 
 
 if __name__ == '__main__':

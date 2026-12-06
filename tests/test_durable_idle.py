@@ -14,18 +14,18 @@ class DurableIdleTests(unittest.TestCase):
     def client(self):
         return native.NativeClient('http://127.0.0.1:1', 'fixture', '/fixture')
 
-    def messages(self):
-        return [{'info': {'id': 'm', 'role': 'user'}, 'parts': []},
-                {'info': {'id': 'n', 'role': 'assistant', 'parentID': 'm', 'time': {}},
+    def messages(self, request='m'):
+        return [{'info': {'id': request, 'role': 'user'}, 'parts': []},
+                {'info': {'id': f'{request}-assistant', 'role': 'assistant', 'parentID': request, 'time': {}},
                  'parts': [{'type': 'text', 'text': 'partial'}]}]
 
-    def snapshot(self, api, now, messages=None, busy=False, questions=None):
+    def snapshot(self, api, now, messages=None, busy=False, questions=None, *, request='m'):
         with patch.object(native, 'boot_id', return_value='boot-one'), \
                 patch.object(native.time, 'monotonic', return_value=now), \
-                patch.object(api, 'messages_since', return_value=messages or self.messages()), \
+                patch.object(api, 'messages_since', return_value=messages or self.messages(request)), \
                 patch.object(api, 'questions', return_value=questions or []), \
                 patch.object(api, 'request', return_value={'s': {'type': 'busy'}} if busy else {}):
-            return api.snapshot('s', 'm')
+            return api.snapshot('s', request)
 
     def terminal(self):
         api = self.client()
@@ -60,14 +60,25 @@ class DurableIdleTests(unittest.TestCase):
         self.assertEqual(result['native_status'], 'busy')
         self.assertEqual(self.snapshot(api, 113)['status'], 'queued')
 
+    def seed_sibling_idle_evidence(self, api):
+        self.assertEqual(self.snapshot(api, 100, request='sibling')['status'], 'queued')
+        self.assertEqual(self.snapshot(api, 111, request='sibling')['status'], 'incomplete')
+
+    def assert_sibling_idle_evidence_remains(self, api):
+        sibling = self.snapshot(api, 113, request='sibling')
+        self.assertEqual(sibling['status'], 'incomplete')
+        self.assertEqual(sibling['idle_unfinished_evidence']['since'], 100)
+
     def test_first_busy_or_question_snapshot_blocks_late_restore_for_that_request(self):
         old = self.terminal()
         for options in ({'busy': True}, {'questions': [{'id': 'pending'}]}):
             with self.subTest(options=options):
                 api = self.client()
+                self.seed_sibling_idle_evidence(api)
                 expected = 'running' if options.get('busy') else 'needs_input'
                 self.assertEqual(self.snapshot(api, 112, **options)['status'], expected)
                 self.restore(api, old)
+                self.assert_sibling_idle_evidence_remains(api)
                 current = self.snapshot(api, 113)
                 self.assertEqual(current['status'], 'queued')
                 self.assertEqual(current['idle_unfinished_evidence']['since'], 113)
@@ -76,11 +87,15 @@ class DurableIdleTests(unittest.TestCase):
     def test_busy_cancellation_snapshot_also_blocks_late_restore(self):
         api = self.client()
         old = self.terminal()
+        self.seed_sibling_idle_evidence(api)
         result = {**old, 'native_status': 'busy', 'questions': [], 'status': 'running'}
         with patch.object(api, '_cancellation_observation', return_value={'result': result, 'idle': None}):
             self.assertEqual(api.cancellation_snapshot('s', 'm')['status'], 'running')
         self.restore(api, old)
-        self.assertEqual(self.snapshot(api, 113)['status'], 'queued')
+        self.assert_sibling_idle_evidence_remains(api)
+        current = self.snapshot(api, 113)
+        self.assertEqual(current['status'], 'queued')
+        self.assertEqual(current['idle_unfinished_evidence']['since'], 113)
 
     def test_other_request_session_boot_or_unknown_boot_cannot_restore(self):
         result = self.terminal()

@@ -357,11 +357,11 @@ class ReviewRegressions(unittest.TestCase):
                       mock.patch.object(live.time, 'monotonic', side_effect=lambda: elapsed),
                       mock.patch.object(live.time, 'sleep', side_effect=update)):
                     result = live.wait_result(self.directory, active, 'm')
-                self.assertEqual(polls, {'budget': 3, 'active failure': 2}.get(outcome, 1))
+                self.assertEqual(polls, {'budget': 3, 'manual': 3, 'active failure': 2}.get(outcome, 1))
                 self.assertLessEqual(elapsed, 0.15)
                 self.assertEqual(result['status'], 'complete' if outcome == 'complete' else 'interrupted')
                 self.assertEqual(result.get('reason'), 'timeout' if outcome in ('settle', 'active failure') else None)
-                self.assertEqual(bool(result.get('timeout_attribution_unresolved')), outcome == 'budget')
+                self.assertEqual(bool(result.get('timeout_attribution_unresolved')), outcome in ('budget', 'manual'))
                 if outcome in ('settle', 'active failure'):
                     self.assertEqual(result['text'], 'final partial')
 
@@ -783,6 +783,35 @@ class ReviewRegressions(unittest.TestCase):
                     self.assertEqual(final['request_cancellation'], pending if ending == 'interrupted' else None)
                     self.assertEqual(final['current_result'].get('reason'), 'timeout' if ending == 'interrupted' else None)
                     api.abort.assert_called_once_with('s')
+
+    def test_newer_running_confirmation_keeps_deadline_ack_pending(self):
+        running = {'session_id': 's', 'request_id': 'm', 'status': 'running', 'native_status': 'busy',
+                   'observed_boot_id': 'boot', 'observed_at_ns': 10}
+        idle = {**running, 'status': 'interrupted', 'native_status': 'idle', 'observed_at_ns': 15}
+        newer_running = {**running, 'observed_at_ns': 20}
+        pending = {'request_id': 'm', 'timeout_seconds': 2}
+        for ending in ('complete', 'interrupted'):
+            with self.subTest(ending=ending):
+                live.update(self.directory, timeout_seconds=2, submitted_at=time.time() - 5,
+                            current_result=None, request_cancellation=None, pending_timeout_cancellation=None)
+                api = mock.Mock()
+                api.cancellation_snapshot.side_effect = [running, newer_running]
+
+                def abort(session):
+                    live.remember(self.directory, idle)
+                    return True
+
+                api.abort.side_effect = abort
+                live.enforce_timeout(self.directory, api, 's')
+                live.remember(self.directory, idle)  # Re-reading the earlier idle evidence cannot settle it.
+                meta = live.read(self.directory)
+                self.assertEqual(meta['current_result'], newer_running)
+                self.assertEqual(meta['pending_timeout_cancellation'], pending)
+                self.assertIsNone(meta['request_cancellation'])
+                live.remember(self.directory, {**idle, 'status': ending, 'observed_at_ns': 30})
+                meta = live.read(self.directory)
+                self.assertIsNone(meta['pending_timeout_cancellation'])
+                self.assertEqual(meta['request_cancellation'], pending if ending == 'interrupted' else None)
 
     def test_retry_of_busy_interruption_ack_cannot_settle_against_older_idle_result(self):
         running = {'session_id': 's', 'request_id': 'm', 'status': 'running', 'native_status': 'busy',
@@ -1232,7 +1261,8 @@ class ReviewRegressions(unittest.TestCase):
         for outcome in ('interrupted', 'complete', 'manual', 'reenforce'):
             with self.subTest(outcome=outcome):
                 live.update(self.directory, current_result=None, request_cancellation=None,
-                            pending_timeout_cancellation=None, timeout_seconds=2, submitted_at=time.time() - 5)
+                            pending_timeout_cancellation=None, manual_abort_uncertain=None,
+                            timeout_seconds=2, submitted_at=time.time() - 5)
                 api = mock.Mock()
                 api.cancellation_snapshot.side_effect = [queued, busy, busy, busy]
                 api.abort.return_value = True
@@ -1245,8 +1275,13 @@ class ReviewRegressions(unittest.TestCase):
                 elif outcome == 'manual':
                     with live.locked(self.directory / 'control.lock'):
                         live.cancel_request(self.directory, api, 's', live.read(self.directory))
-                    self.assertIsNone(live.read(self.directory)['pending_timeout_cancellation'])
+                    self.assertEqual(live.read(self.directory)['pending_timeout_cancellation'], cancellation)
+                    self.assertEqual(live.read(self.directory)['manual_abort_uncertain'], 'm')
                     self.assertIsNone(live.read(self.directory)['request_cancellation'])
+                    live.remember(self.directory, {**queued, 'status': 'interrupted'})
+                    latest = live.read(self.directory)
+                    self.assertNotIn('reason', latest['current_result'])
+                    self.assertEqual(latest['pending_timeout_cancellation'], cancellation)
                 else:
                     live.remember(self.directory, {**queued, 'status': outcome})
                     meta = live.read(self.directory)
@@ -2522,6 +2557,7 @@ class ReviewRegressions(unittest.TestCase):
         api.snapshot.return_value = {**refreshed, 'observed_at_ns': 5}
         real_sync = worker.sync_directory
         stage_started = False
+        synced_after_stage = False
 
         def stage(*args):
             nonlocal stage_started
@@ -2530,9 +2566,10 @@ class ReviewRegressions(unittest.TestCase):
             return 'next', {}
 
         def sync(path):
+            nonlocal synced_after_stage
+            real_sync(path)
             if stage_started and path == self.turn:
-                raise OSError('earlier turn is unavailable for extra sync')
-            return real_sync(path)
+                synced_after_stage = True
 
         api.stage.side_effect = stage
         with (mock.patch.object(worker, 'STATE', self.root), mock.patch.object(live, 'ensure_server'),
@@ -2541,6 +2578,7 @@ class ReviewRegressions(unittest.TestCase):
             worker.credit_save(False, None)
             self.assertEqual(live.send(self.directory, 'distinct', 'new')['request_id'], 'next')
         api.dispatch.assert_called_once_with('s', 'next', {})
+        self.assertTrue(synced_after_stage)
         self.assertEqual(json.loads((self.turn / 'status.json').read_text()), refreshed)
 
     def test_explicit_same_submission_recovers_exact_staged_task_and_consumes_proof_before_dispatch(self):
@@ -2619,9 +2657,12 @@ class ReviewRegressions(unittest.TestCase):
 
             api.cancellation_snapshot.side_effect = read_native
             api.message_absent.return_value = True
-            with self.assertRaisesRegex(ValueError, 'definitive idle result'):
+            with self.assertRaisesRegex(ValueError, 'Prior request changed during staging; native dispatch was not sent'):
                 live.send(self.directory, task, 'key')
             api.message_absent.assert_called_once_with('s', 'staged')
+            api.dispatch.assert_not_called()
+            self.assertEqual(json.loads(path.read_text()), receipt)
+            self.assertEqual(live.read(self.directory)['current_result'], complete)
             late_prior = complete
             api.message_absent.return_value = False
             with self.assertRaisesRegex(ValueError, 'prepared message is absent'):

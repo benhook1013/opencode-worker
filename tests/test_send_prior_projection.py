@@ -13,8 +13,8 @@ import worker
 
 class SendPriorProjectionTest(unittest.TestCase):
     def test_adoption_repairs_prior_turn_or_preserves_same_id_retry(self):
-        for fail_repair in (False, True):
-            with self.subTest(fail_repair=fail_repair), tempfile.TemporaryDirectory() as path, ExitStack() as mocks:
+        for fault in (None, 'text repair failed', 'directory sync failed'):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as path, ExitStack() as mocks:
                 root = Path(path)
                 directory = root / ('a' * 32)
                 turn = directory / 'turn-one'
@@ -38,12 +38,16 @@ class SendPriorProjectionTest(unittest.TestCase):
                 api = mock.Mock(**{'snapshot.return_value': prior})
                 original_atomic = live.atomic
                 original_text = worker.durable_text
+                original_sync = worker.sync_directory
 
                 stage_started = False
 
                 def stage(*args):
                     nonlocal stage_started
                     stage_started = True
+                    if fault == 'directory sync failed':
+                        return 'next', payload
+
                     def fail_metadata(target, value):
                         if target == meta_path:
                             raise OSError('prior metadata commit failed')
@@ -66,24 +70,35 @@ class SendPriorProjectionTest(unittest.TestCase):
                         raise OSError('prior text repair failed')
                     return original_text(target, value)
 
+                def fail_prior_sync(target):
+                    if stage_started and target == turn:
+                        raise OSError('prior directory sync failed')
+                    return original_sync(target)
+
                 api.stage.side_effect = stage
                 api.dispatch.side_effect = dispatch
                 mocks.enter_context(mock.patch.object(worker, 'STATE', root))
                 mocks.enter_context(mock.patch.object(live, 'ensure_server'))
                 mocks.enter_context(mock.patch.object(live, 'client', return_value=api))
                 worker.credit_save(False, None)
-                if fail_repair:
-                    with mock.patch.object(worker, 'durable_text', side_effect=fail_repair_text):
-                        with self.assertRaisesRegex(ValueError, 'native dispatch was not sent.*prior text repair failed'):
-                            live.send(directory, task, 'key')
+                if fault is not None:
+                    method, failure = (('durable_text', fail_repair_text) if fault == 'text repair failed'
+                                       else ('sync_directory', fail_prior_sync))
+                    with (mock.patch.object(worker, method, side_effect=failure),
+                          self.assertRaisesRegex(ValueError, f'native dispatch was not sent.*prior {fault}')):
+                        live.send(directory, task, 'key')
                     receipt_path, = directory.glob('turn-*/receipt.json')
                     receipt = json.loads(receipt_path.read_text())
                     self.assertEqual(receipt['staged_dispatch']['payload'], payload)
                     self.assertEqual(live.read(directory)['current_request_id'], 'old')
                     api.dispatch.assert_not_called()
-                    complete = {**prior, 'status': 'complete'}
-                    api.snapshot.return_value = complete
-                    api.cancellation_snapshot.return_value = complete
+                    # Repairing local storage need not make the prior native result definitive.
+                    api.cancellation_snapshot.return_value = prior
+                    api.message_absent.return_value = False
+                    with self.assertRaisesRegex(ValueError, 'exact prepared message is absent'):
+                        live.send(directory, task, 'key')
+                    api.dispatch.assert_not_called()
+                    self.assertEqual(json.loads(receipt_path.read_text()), receipt)
                     api.message_absent.return_value = True
                 self.assertEqual(live.send(directory, task, 'key')['request_id'], 'next')
                 api.stage.assert_called_once()
