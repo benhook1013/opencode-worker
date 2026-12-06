@@ -32,6 +32,10 @@ class LiveLatchShutdownTests(unittest.TestCase):
         self.addCleanup(self.state.stop)
         worker.credit_save(False, None)
 
+    def publish_stopped_while_signalling(self):
+        meta = live.read(self.directory)
+        live.atomic(self.directory / 'metadata.json', {**meta, 'server_lifecycle': 'stopped'})
+
     def error_result(self):
         return {'request_id': 'm', 'status': 'failed', 'native_status': 'idle',
                 'text': 'retained output', 'execution_observed': True,
@@ -97,7 +101,7 @@ class LiveLatchShutdownTests(unittest.TestCase):
                                               mock.call.cancellation_snapshot('s', 'm')])
             self.assertEqual(live.read(self.directory)['current_result'], result)
             self.assertEqual((self.turn / 'result.txt').read_text(), 'final output')
-            live.update(self.directory, server_lifecycle='stopped')
+            self.publish_stopped_while_signalling()
             return True
         with mock.patch.object(live, 'client', return_value=api), \
                 mock.patch.object(live, 'signal_owned', side_effect=signal) as stopped, \
@@ -134,7 +138,7 @@ class LiveLatchShutdownTests(unittest.TestCase):
 
                 def signal(meta, kind, signum):
                     self.assertEqual(live.read(self.directory)['current_result'], result)
-                    live.update(self.directory, server_lifecycle='stopped')
+                    self.publish_stopped_while_signalling()
                     return True
 
                 def sync(path):
@@ -199,7 +203,7 @@ class LiveLatchShutdownTests(unittest.TestCase):
 
                 def signal(*args):
                     self.assertEqual(live.read(self.directory)['current_result'], result)
-                    live.update(self.directory, server_lifecycle='stopped')
+                    self.publish_stopped_while_signalling()
                     return True
 
                 def launch(*args):
@@ -262,7 +266,7 @@ class LiveLatchShutdownTests(unittest.TestCase):
                                               mock.call.cancellation_snapshot('s', 'm'),
                                               mock.call.cancellation_status('s', deadline=mock.ANY),
                                               mock.call.cancellation_status('s', deadline=mock.ANY)])
-            live.update(self.directory, server_lifecycle='stopped')
+            self.publish_stopped_while_signalling()
             return True
 
         with (mock.patch.object(live, 'client', return_value=api),
@@ -273,6 +277,41 @@ class LiveLatchShutdownTests(unittest.TestCase):
         stopped.assert_called_once()
         self.assertEqual(json.loads(output.getvalue())['status'], 'stopped')
         self.assertIn('after the first native idle check: lost terminal observation', errors.getvalue())
+
+    def test_shutdown_only_signals_for_durable_result_matching_final_observation(self):
+        observed = {'session_id': 's', 'request_id': 'm', 'status': 'failed', 'native_status': 'idle',
+                    'text': 'partial output', 'error': {'name': 'FirstError'},
+                    'observed_boot_id': 'boot', 'observed_at_ns': 10}
+        for change in ({}, {'status': 'interrupted'}, {'text': 'conflicting text'}, {'error': {'name': 'OtherError'}}):
+            with self.subTest(change=change):
+                live.update(self.directory, server_lifecycle='running', stop_requested=False, current_result=None)
+                retained = {**observed, 'observed_at_ns': 20, **change}
+                api = mock.Mock()
+                api.abort.return_value = False
+                api.cancellation_status.return_value = 'idle'
+
+                def snapshot(*args):
+                    live.remember(self.directory, retained)
+                    return observed
+
+                def signal(*args):
+                    with self.assertRaises(BlockingIOError), live.locked(self.directory / 'metadata.lock', blocking=False):
+                        pass
+                    self.publish_stopped_while_signalling()
+                    return True
+
+                api.cancellation_snapshot.side_effect = snapshot
+                with (mock.patch.object(live, 'client', return_value=api),
+                      mock.patch.object(live, 'signal_owned', side_effect=signal) as stopped,
+                      contextlib.redirect_stdout(io.StringIO())):
+                    if change:
+                        with self.assertRaisesRegex(ValueError, 'conflicts with the final native observation'):
+                            live.main(['shutdown', self.directory.name])
+                        stopped.assert_not_called()
+                    else:
+                        self.assertEqual(live.main(['shutdown', self.directory.name]), 0)
+                        stopped.assert_called_once()
+                self.assertEqual(live.read(self.directory)['current_result'], retained)
 
     def test_shutdown_snapshot_failure_requires_fresh_idle_and_exact_terminal_proof(self):
         terminal = {'request_id': 'm', 'status': 'interrupted', 'native_status': 'idle'}

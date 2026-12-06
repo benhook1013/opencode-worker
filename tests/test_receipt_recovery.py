@@ -85,12 +85,14 @@ class ReceiptRecoveryTests(unittest.TestCase):
                     allow_write=False,worktree=str(self.directory),settings_sha256=live.settings_digest(old))
         args=argparse.Namespace(max_steps=3,max_output_tokens=None,context_window=None,model_output_limit=None,
                                 timeout=None,long_context=None)
-        real_update=live.update
-        def fail_commit(directory,**fields):
-            if fields.get('controls_pending') is False:
+        real_atomic = live.atomic
+
+        def fail_commit(path, value):
+            if path == self.directory / 'metadata.json' and value.get('controls_pending') is False:
                 raise OSError('simulated interrupted metadata commit')
-            return real_update(directory,**fields)
-        with patch.object(live,'update',side_effect=fail_commit):
+            return real_atomic(path, value)
+
+        with patch.object(live, 'atomic', side_effect=fail_commit):
             with self.assertRaisesRegex(OSError,'simulated'):
                 live.configure_idle(self.directory,args)
         self.assertTrue(live.read(self.directory)['controls_pending'])

@@ -33,6 +33,10 @@ class ReviewRegressions(unittest.TestCase):
             'model': 'openai/gpt-6-luna', 'reasoning': 'high', 'server_lifecycle': 'running'})
         (self.root / 'project').mkdir()
 
+    def publish_stopped_while_signalling(self):
+        meta = live.read(self.directory)
+        live.atomic(self.directory / 'metadata.json', {**meta, 'server_lifecycle': 'stopped'})
+
     def test_wait_recovers_retained_result_when_backend_stops_before_connect(self):
         api = mock.Mock()
         def bounded_wait(*args, **kwargs):
@@ -277,6 +281,27 @@ class ReviewRegressions(unittest.TestCase):
                 self.assertEqual(result['text'], 'final' if retained == complete else 'partial')
                 self.assertEqual(bool(result.get('timeout_attribution_unresolved')), retained != complete)
 
+    def test_wait_keeps_exact_interruption_over_newer_provisional_and_allows_receipt_grace(self):
+        interrupted = {'session_id': 's', 'request_id': 'm', 'status': 'interrupted', 'native_status': 'idle',
+                       'observed_at_ns': 20, 'observed_boot_id': 'boot', 'text': 'partial'}
+        provisional = {**interrupted, 'status': 'incomplete', 'incomplete_reason': 'dispatched_without_execution',
+                       'observed_at_ns': 30, 'text': ''}
+        live.update(self.directory, current_result=provisional)
+        claim = live.TimeoutReceiptRetry(self.directory)
+        timeout = {'request_id': 'm', 'timeout_seconds': 2}
+
+        def owner_step(seconds):
+            with live.locked(self.directory / 'control.lock', blocking=False):
+                live.update(self.directory, request_cancellation=timeout)
+                claim.close()
+
+        with claim.attempt(), mock.patch.object(live.time, 'sleep', side_effect=owner_step) as sleep:
+            result = live.wait_result(self.directory, interrupted, 'm')
+        sleep.assert_called_once()
+        self.assertEqual(result['status'], 'interrupted')
+        self.assertEqual(result['text'], 'partial')
+        self.assertEqual(result['reason'], 'timeout')
+
     def test_controls_do_not_stop_queued_idle_request(self):
         from argparse import Namespace
         api = mock.Mock()
@@ -479,7 +504,7 @@ class ReviewRegressions(unittest.TestCase):
 
         def signal_after_receipt(*args):
             self.assertEqual(json.loads(status_file.read_text()), expected)
-            live.update(self.directory, server_lifecycle='stopped')
+            self.publish_stopped_while_signalling()
             return True
 
         for lifecycle in ('running', 'stopped'):
@@ -512,6 +537,31 @@ class ReviewRegressions(unittest.TestCase):
                     self.assertEqual(signal.call_count, int(lifecycle == 'running'))
                     config.assert_called_once()
                     self.assertIsNone(live.read(self.directory)['timeout_seconds'])
+
+    def test_controls_refuse_to_stop_or_change_settings_if_manual_partial_cannot_be_projected(self):
+        from argparse import Namespace
+        interrupted = {'request_id': 'm', 'status': 'interrupted', 'native_status': 'idle',
+                       'questions': [], 'text': 'manual partial'}
+        api = mock.Mock()
+        api.snapshot.return_value = {**interrupted, 'status': 'incomplete',
+                                     'incomplete_reason': 'dispatched_without_execution'}
+        settings_file = self.directory / 'settings.json'
+        settings_file.write_text('original settings')
+        for lifecycle in ('running', 'stopped'):
+            with self.subTest(lifecycle=lifecycle):
+                live.update(self.directory, current_result=interrupted, server_lifecycle=lifecycle,
+                            request_cancellation={'request_id': 'm', 'timeout_seconds': None})
+                with (mock.patch.object(live, 'client', return_value=api),
+                      mock.patch.object(live, 'signal_owned') as signal,
+                      mock.patch.object(worker, 'config') as config,
+                      mock.patch.object(worker, 'durable_text', side_effect=OSError('text projection failed')),
+                      self.assertRaisesRegex(ValueError, 'controls were not changed.*text projection failed')):
+                    live.configure_idle(self.directory, Namespace(timeout=0))
+                signal.assert_not_called()
+                config.assert_not_called()
+                self.assertEqual(settings_file.read_text(), 'original settings')
+                self.assertEqual(live.read(self.directory)['server_lifecycle'], lifecycle)
+                self.assertNotIn('controls_pending', live.read(self.directory))
 
     def test_idle_timer_restarts_for_new_request_without_observed_activity(self):
         live.update(self.directory, idle_reap_seconds=30)
@@ -1157,7 +1207,7 @@ class ReviewRegressions(unittest.TestCase):
         owner_api.abort.side_effect = abort_with_racing_receipt
 
         def stop(*args):
-            live.update(self.directory, server_lifecycle='stopped')
+            self.publish_stopped_while_signalling()
             return True
 
         def fail_metadata_sync(path):
@@ -1438,7 +1488,7 @@ class ReviewRegressions(unittest.TestCase):
         interrupted = {'request_id': 'm', 'status': 'interrupted', 'native_status': 'idle'}
 
         def stopped(*args):
-            live.update(self.directory, server_lifecycle='stopped')
+            self.publish_stopped_while_signalling()
             return True
 
         for action, pre_abort, receipt_request in (
@@ -2128,6 +2178,49 @@ class ReviewRegressions(unittest.TestCase):
         api.dispatch.assert_not_called()
         self.assertEqual(live.read(self.directory)['current_result'], retained)
 
+    def test_distinct_send_checks_newer_active_result_before_stage_and_at_cursor_publication(self):
+        old = {'request_id': 'm', 'session_id': 's', 'status': 'incomplete', 'native_status': 'idle',
+               'observed_at_ns': 10, 'observed_boot_id': 'boot', 'incomplete_reason': 'dispatched_without_execution'}
+        active = {**old, 'status': 'running', 'native_status': 'busy', 'observed_at_ns': 20}
+        for window in ('before stage', 'during stage'):
+            with self.subTest(window=window):
+                live.update(self.directory, current_result=None)
+                api = mock.Mock()
+
+                def snapshot(*args):
+                    if window == 'before stage':
+                        live.remember(self.directory, active)
+                    return old
+
+                def stage(*args):
+                    with live.locked(self.directory / 'metadata.lock', blocking=False):
+                        self.assertEqual(live.read(self.directory)['current_request_id'], 'm')
+                    live.remember(self.directory, active)
+                    return 'staged', {}
+
+                api.snapshot.side_effect = snapshot
+                api.stage.side_effect = stage
+                with (mock.patch.object(worker, 'STATE', self.root), mock.patch.object(live, 'ensure_server'),
+                      mock.patch.object(live, 'client', return_value=api)):
+                    worker.credit_save(False, None)
+                    with self.assertRaisesRegex(ValueError, 'Newer native work was retained'):
+                        live.send(self.directory, 'distinct', window)
+                    if window == 'during stage':
+                        with self.assertRaisesRegex(ValueError, 'Uncertain native staging receipt'):
+                            live.send(self.directory, 'another distinct', 'another')
+                self.assertEqual(api.stage.call_count, int(window == 'during stage'))
+                api.dispatch.assert_not_called()
+                self.assertEqual(live.read(self.directory)['current_result'], active)
+                self.assertEqual(live.read(self.directory)['current_request_id'], 'm')
+                self.assertEqual(live.read(self.directory)['latest_turn'], self.turn.name)
+                staged = list(self.directory.glob('turn-*/receipt.json'))
+                self.assertEqual(len(staged), int(window == 'during stage'))
+                if staged:
+                    receipt = json.loads(staged[0].read_text())
+                    self.assertEqual(receipt['stage_status'], 'staged')
+                    self.assertEqual(receipt['dispatch_status'], 'pending')
+                    self.assertEqual(receipt['request_id'], 'staged')
+
     def test_controls_reject_starting_backend(self):
         from argparse import Namespace
         live.update(self.directory, server_lifecycle='starting')
@@ -2426,7 +2519,7 @@ class ReviewRegressions(unittest.TestCase):
         api.cancellation_snapshot.side_effect = OSError('final snapshot unavailable')
         api.cancellation_status.return_value = 'idle'
         def stopped(*args):
-            live.update(self.directory, server_lifecycle='stopped')
+            self.publish_stopped_while_signalling()
             return True
         with (mock.patch.object(worker, 'STATE', self.root), mock.patch.object(live, 'client', return_value=api),
               mock.patch.object(live, 'signal_owned', side_effect=stopped) as signal_owned,
@@ -2460,7 +2553,7 @@ class ReviewRegressions(unittest.TestCase):
                     return True
 
                 def stopped(*args):
-                    live.update(self.directory, server_lifecycle='stopped')
+                    self.publish_stopped_while_signalling()
                     return True
 
                 api.abort.side_effect = abort
@@ -2609,6 +2702,30 @@ class ReviewRegressions(unittest.TestCase):
         sync.assert_not_called()
         api.abort.assert_called_once_with('s')
         self.assertIsNone(live.read(self.directory).get('manual_abort_uncertain'))
+
+    def test_manual_abort_needs_metadata_lock_only_for_exact_timeout_history(self):
+        lock = live.locked
+        active = {'session_id': 's', 'request_id': 'm', 'status': 'running', 'native_status': 'busy'}
+        for timed in (False, True):
+            with self.subTest(timed=timed):
+                saved = live.update(self.directory, pending_timeout_cancellation=None)
+                if timed:
+                    saved = {**saved, 'pending_timeout_cancellation': {'request_id': 'm', 'timeout_seconds': 2}}
+                api = mock.Mock()
+                api.abort.return_value = True
+                api.cancellation_snapshot.return_value = active
+
+                def unavailable_metadata(path, **kwargs):
+                    return lock(path, blocking=False) if path.name == 'metadata.lock' else lock(path, **kwargs)
+
+                with lock(self.directory / 'control.lock'), lock(self.directory / 'metadata.lock'), \
+                        mock.patch.object(live, 'locked', side_effect=unavailable_metadata):
+                    if timed:
+                        with self.assertRaisesRegex(ValueError, 'native abort was not sent'):
+                            live.cancel_request(self.directory, api, 's', saved)
+                    else:
+                        live.cancel_request(self.directory, api, 's', saved)
+                self.assertEqual(api.abort.call_count, int(not timed))
 
     def test_untimed_followup_abort_ignores_retired_timeout_claim_inode(self):
         retry = live.TimeoutReceiptRetry(self.directory)
@@ -2964,8 +3081,15 @@ class ReviewRegressions(unittest.TestCase):
         api.stage.return_value = ('orphan', {})
         api.snapshot.return_value = {'status': 'complete', 'native_status': 'idle', 'request_id': 'm'}
         live.remember(self.directory, api.snapshot.return_value)
+        atomic = live.atomic
+
+        def fail_publication(path, value):
+            if path == self.directory / 'metadata.json' and value.get('current_request_id') == 'orphan':
+                raise OSError('metadata adoption failed')
+            atomic(path, value)
+
         with mock.patch.object(live, 'require_known_dispatch'), mock.patch.object(live.batch, 'credit_lock', side_effect=contextlib.nullcontext), mock.patch.object(live.batch, 'credit_preflight'), mock.patch.object(live.batch, 'validate_worktree'), mock.patch.object(live, 'ensure_server'), mock.patch.object(live, 'remember'), mock.patch.object(live, 'client', return_value=api):
-            with mock.patch.object(live, 'update', side_effect=OSError('metadata adoption failed')):
+            with mock.patch.object(live, 'atomic', side_effect=fail_publication):
                 with self.assertRaisesRegex(OSError, 'metadata adoption failed'):
                     live.send(self.directory, 'first task', 'first')
             api.dispatch.assert_not_called()

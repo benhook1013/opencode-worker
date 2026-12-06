@@ -619,6 +619,68 @@ class DispatchOutcomeTests(unittest.TestCase):
                 dispatch.assert_not_called()
 
 
+class CancellationStatusTests(unittest.TestCase):
+    def child(self, status):
+        child = mock.MagicMock()
+        child.__enter__.return_value = child
+        child.poll.return_value = 0
+        child.returncode = 0
+        child.communicate.return_value = (json.dumps({'result': status}).encode(), None)
+        return child
+
+    def test_busy_status_restarts_idle_stability_for_the_polled_session(self):
+        api = transport.NativeClient('http://127.0.0.1:1', 'fixture-only', '/fixture')
+        observer = transport.NativeClient('http://127.0.0.1:1', 'fixture-only', '/fixture')
+        clock = mock.Mock(return_value=100)
+
+        def unfinished_history(_session, request):
+            return [{'info': {'id': request, 'role': 'user'}, 'parts': []},
+                    {'info': {'id': request + '-assistant', 'role': 'assistant', 'parentID': request}, 'parts': []}]
+
+        with (mock.patch.object(transport.NativeClient, 'messages_since', side_effect=unfinished_history),
+              mock.patch.object(transport.NativeClient, 'questions', return_value=[]),
+              mock.patch.object(transport.NativeClient, 'request', return_value={}),
+              mock.patch.object(transport, 'boot_id', return_value='fixture-boot'),
+              mock.patch.object(transport.time, 'monotonic', clock),
+              mock.patch.object(transport.subprocess, 'Popen', side_effect=[self.child('idle'), self.child('busy')])):
+            old = api.snapshot('session', 'request')
+            api.snapshot('session', 'another')
+            api.snapshot('other-session', 'request')
+            unseen = observer.snapshot('session', 'unseen')
+
+            clock.return_value = 112
+            self.assertEqual(api.cancellation_status('session', deadline=113), 'idle')
+            self.assertEqual(api.snapshot('session', 'request')['status'], 'incomplete')
+
+            clock.return_value = 113
+            self.assertEqual(api.cancellation_status('session', deadline=114), 'busy')
+            clock.return_value = 114
+            api.restore_idle_evidence('session', 'request', old)
+            api.restore_idle_evidence('session', 'unseen', unseen)
+            for request in ('request', 'another', 'unseen'):
+                with self.subTest(request=request):
+                    result = api.snapshot('session', request)
+                    self.assertEqual(result['status'], 'queued')
+                    self.assertEqual(result['idle_unfinished_evidence']['since'], 114)
+            self.assertEqual(api.snapshot('other-session', 'request')['status'], 'incomplete')
+
+            newer = observer.snapshot('session', 'newer')
+            clock.return_value = 125
+            api.restore_idle_evidence('session', 'newer', newer)
+            self.assertEqual(api.snapshot('session', 'newer')['status'], 'incomplete')
+            self.assertEqual(api.snapshot('session', 'request')['status'], 'incomplete')
+
+    def test_status_passes_remaining_shutdown_budget_to_child(self):
+        api = transport.NativeClient('http://127.0.0.1:1', 'fixture-only', '/fixture')
+        child = self.child('idle')
+        with (mock.patch.object(transport.time, 'monotonic', side_effect=[100, 100.125, 100.25]),
+              mock.patch.object(transport.subprocess, 'Popen', return_value=child)):
+            self.assertEqual(api.cancellation_status('session', deadline=100.375), 'idle')
+        child.communicate.assert_called_once_with(mock.ANY, timeout=0.25)
+        payload = json.loads(child.communicate.call_args.args[0])
+        self.assertEqual((payload['operation'], payload['session_id']), ('status', 'session'))
+
+
 class EventReconciliationTests(unittest.TestCase):
     def test_wait_rejects_permanent_http_errors_in_both_handlers(self):
         for code in (301, 400, 401, 403, 404, 422):
