@@ -131,12 +131,17 @@ def update(directory, **fields):
 
 
 
-def process_identity(pid):
+def process_stat(pid):
     try:
         fields = Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()
-        return fields[19]
+        return fields[19], fields[0]
     except (OSError, IndexError):
         return None
+
+
+def process_identity(pid):
+    stat = process_stat(pid)
+    return stat[0] if stat else None
 
 
 def signal_owned(meta, kind, signum):
@@ -213,10 +218,12 @@ def reconcile_pending_timeout(meta, result):
             or not (pending['request_id'] == meta.get('current_request_id') == result.get('request_id'))
             or not definitive_result(result)):
         return
+    interrupted = result['status'] == 'interrupted'
+    if interrupted and meta.get('manual_abort_uncertain') == pending['request_id']:
+        return
     meta['pending_timeout_cancellation'] = None
     previous = meta.get('request_cancellation') or {}
-    if (result['status'] == 'interrupted' and previous.get('request_id') != pending['request_id']
-            and meta.get('manual_abort_uncertain') != pending['request_id']):
+    if interrupted and previous.get('request_id') != pending['request_id']:
         meta['request_cancellation'] = pending
 
 
@@ -316,8 +323,11 @@ def reconcile_timeout_before_manual_abort(directory, api, session, request_id):
                         return
                     if retained.get('request_id') != request_id or not definitive_result(retained):
                         raise ValueError('The observed interruption conflicts with a newer active result')
+            dispatch_was_pending = latest.get('pending_dispatch')
             recover_manual_dispatch(directory, latest, retained)
-            commit_retained_timeout(directory, latest, discard_pending=True, report_projection_failure=True)
+            if (dispatch_was_pending != latest.get('pending_dispatch')
+                    or (retained.get('request_id') == request_id and definitive_result(retained))):
+                commit_retained_timeout(directory, latest, report_projection_failure=True)
     except (OSError, ValueError) as error:
         raise ValueError(f'Could not durably settle or clear prior timeout attribution for {request_id}; '
                          f'native abort was not sent: {error}') from error
@@ -338,25 +348,45 @@ def prepare_manual_abort(directory, session, saved):
                                 or latest.get('manual_abort_uncertain') == request_id
                                 or (previous.get('request_id') == request_id and previous.get('timeout_seconds')))
         if timed and previous.get('request_id') != request_id and latest.get('manual_abort_uncertain') != request_id:
-            # An ACK or a lost response cannot distinguish a prior manual abort from a later timeout.
-            latest['manual_abort_uncertain'] = request_id
-            atomic(directory / 'metadata.json', latest)
+            # Keep unresolved deadline evidence while the marker prevents an observer from promoting it.
+            marked = {**latest, 'manual_abort_uncertain': request_id}
+            try:
+                atomic(directory / 'metadata.json', marked)
+            except OSError as error:
+                try:
+                    atomic(directory / 'metadata.json', latest)
+                except OSError as rollback_error:
+                    message = f'{error}; unable to durably roll back manual abort uncertainty: {rollback_error}'
+                    # Rollback itself can replace the marker before failing its directory sync.
+                    try:
+                        atomic(directory / 'metadata.json', marked)
+                    except OSError as preserve_error:
+                        message += f'; unable to durably preserve the uncertainty marker: {preserve_error}'
+                    raise ValueError(message) from error
+                raise
             return True
         elif timed or (directory / TIMEOUT_RECEIPT_LOCK).exists():
             batch.sync_directory(directory)
         return False
 
 
-def clear_manual_abort_uncertainty(directory, request_id):
+def clear_manual_abort_uncertainty(directory, request_id, *, abort_not_sent=False):
     with locked(directory / 'metadata.lock'):
         latest = read(directory)
         if latest.get('current_request_id') == request_id == latest.get('manual_abort_uncertain'):
             try:
-                atomic(directory / 'metadata.json', {**latest, 'manual_abort_uncertain': None})
+                amended = {**latest, 'manual_abort_uncertain': None}
+                commit_retained_timeout(directory, amended, discard_pending=not abort_not_sent,
+                                        report_projection_failure=True)
             except OSError:
                 # A failed directory sync can leave the clear visible after replacement.
                 atomic(directory / 'metadata.json', latest)
                 raise
+
+
+def connection_refused_before_send(error):
+    # The native client connects directly to loopback with proxying and redirects disabled.
+    return isinstance(error.reason if isinstance(error, URLError) else error, ConnectionRefusedError)
 
 
 def cancel_request(directory, api, session, meta, timeout_seconds=None, *, require_interruption=False,
@@ -376,11 +406,9 @@ def cancel_request(directory, api, session, meta, timeout_seconds=None, *, requi
     try:
         acknowledged = api.abort(session)
     except OSError as error:
-        refusal = error.reason if isinstance(error, URLError) else error
-        # The native client connects directly to loopback with proxying and redirects disabled.
-        if installed_uncertainty and isinstance(refusal, ConnectionRefusedError):
+        if installed_uncertainty and connection_refused_before_send(error):
             try:
-                clear_manual_abort_uncertainty(directory, request_id)
+                clear_manual_abort_uncertainty(directory, request_id, abort_not_sent=True)
             except (OSError, ValueError) as settlement_error:
                 report_stop_receipt_failure('clear manual abort uncertainty after a refused connection', settlement_error)
         raise
@@ -503,7 +531,7 @@ def retry_timeout_ack(directory, evidence):
         commit_retained_timeout(directory, meta)
 
 
-def enforce_after_ack_receipt_failure(api, session, meta, timeout_retry):
+def enforce_after_ack_receipt_failure(directory, api, session, meta, timeout_retry):
     evidence = timeout_retry.evidence
     request_id = evidence['request_id']
     previous = meta.get('request_cancellation') or {}
@@ -513,8 +541,15 @@ def enforce_after_ack_receipt_failure(api, session, meta, timeout_retry):
     try:
         observed = api.cancellation_snapshot(session, request_id)
     except (OSError, ValueError):
+        observed = {}
+    if (observed.get('request_id') not in (None, request_id)
+            or observed.get('session_id', session) != session):
         return
-    if observed.get('request_id') != request_id or observed.get('session_id', session) != session:
+    if observed.get('request_id') is None:
+        retained = read(directory).get('current_result') or {}
+        if not evidence.get('result') and not (retained.get('request_id') == request_id
+                and retained.get('session_id', session) == session and definitive_result(retained)):
+            api.abort(session)  # Observation unavailable; retain only the original ACK as evidence.
         return
     if observed.get('status') == 'interrupted':
         if not meta.get('pending_dispatch') or observed.get('execution_observed') or evidence.get('busy_execution'):
@@ -557,7 +592,7 @@ def enforce_timeout(directory, api, session, stopping=None, *, timeout_retry=Non
                 try:
                     retry_timeout_ack(directory, evidence)
                 except OSError:
-                    enforce_after_ack_receipt_failure(api, session, meta, timeout_retry)
+                    enforce_after_ack_receipt_failure(directory, api, session, meta, timeout_retry)
                     raise
                 timeout_retry.close()
                 return
@@ -669,6 +704,26 @@ def recover_confirmed_dispatch(directory, meta):
     batch.sync_directory(directory / turn)
     meta['pending_dispatch'] = None
     return True
+
+
+def read_pending_dispatch_receipt(directory, meta):
+    turn = meta.get('pending_dispatch')
+    if not turn or turn != meta.get('latest_turn'):
+        return None
+    try:
+        receipt = json.loads((directory / turn / 'receipt.json').read_text())
+    except (FileNotFoundError, ValueError):
+        return None
+    if (receipt.get('dispatch_status') == 'pending' and receipt.get('stage_status') == 'staged'
+            and receipt.get('session_id') == meta.get('session_id')
+            and receipt.get('request_id') == meta.get('current_request_id')):
+        return receipt
+    return None
+
+
+def dispatch_proved_unsent(directory, meta):
+    receipt = read_pending_dispatch_receipt(directory, meta)
+    return bool(receipt and receipt.get('dispatch_delivery') == 'refused_before_send')
 
 
 def repair_terminal_projection(directory, meta, *, required=False, observed=None):
@@ -1215,7 +1270,17 @@ def _send(directory, task, submission_id=None):
                    pending_submission=None, pending_dispatch=turn.name, status='queued')
             try:
                 api.dispatch(meta['session_id'], message, payload)
-            except OSError:
+            except OSError as error:
+                if connection_refused_before_send(error):
+                    with locked(directory / 'metadata.lock'):
+                        latest = read(directory)
+                        receipt = read_pending_dispatch_receipt(directory, latest)
+                        if (receipt and latest['pending_dispatch'] == turn.name
+                                and receipt['request_id'] == message):
+                            atomic(turn / 'receipt.json', {**receipt, 'dispatch_delivery': 'refused_before_send'})
+                    raise ValueError(f'Worker {directory.name} native dispatch connection was refused before sending. '
+                                     'The staged request is retained. Use shutdown to stop a verified idle backend; '
+                                     'nothing was redispatched.') from error
                 raise ValueError(f'Worker {directory.name} retained an uncertain native dispatch; inspect status. Nothing was redispatched.') from None
             with locked(directory / 'metadata.lock'):
                 latest = read(directory)
@@ -1485,7 +1550,8 @@ def configure_idle(directory, args):
         timeout = getattr(args, 'timeout', None)
         if timeout is not None and timeout < 0:
             raise ValueError('Timeout must be positive or 0 for unlimited')
-        if meta.get('server_lifecycle') == 'running':
+        running = meta.get('server_lifecycle') == 'running'
+        if running:
             api = client(directory)
             if meta.get('current_request_id'):
                 state = api.snapshot(meta['session_id'], meta['current_request_id'])
@@ -1493,10 +1559,18 @@ def configure_idle(directory, args):
                 state = {'native_status': api.request('GET', '/session/status').get(meta['session_id'], {'type': 'idle'})['type'],
                          'questions': api.questions(meta['session_id'])}
             if (state['native_status'] != 'idle' or state['questions']
-                    or (meta.get('current_request_id') and state.get('status') not in TERMINAL)):
+                    or (meta.get('current_request_id') and (state.get('status') not in TERMINAL
+                        or state.get('request_id') != meta['current_request_id']
+                        or state.get('session_id', meta['session_id']) != meta['session_id']))):
                 raise ValueError('Control overrides require an idle worker; send without overrides to follow up live')
             if meta.get('current_request_id'):
                 remember(directory, state)
+        latest = read(directory)
+        pending_timeout = latest.get('pending_timeout_cancellation') or {}
+        if latest.get('current_request_id') and pending_timeout.get('request_id') == latest['current_request_id']:
+            raise ValueError('Prior request has unresolved timeout attribution; controls were not changed. '
+                             'Wait for a definitive result or explicitly cancel, then retry.')
+        if running:
             # Stop only this idle managed backend; the native DB/session remains.
             signal_owned(meta, 'owner', signal.SIGTERM)
             deadline = time.monotonic() + 10
@@ -1523,9 +1597,10 @@ def recorded_process_exited(meta, kind):
     pid, ticks = meta.get(f'{kind}_pid'), meta.get(f'{kind}_start_ticks')
     if not pid or not ticks:
         return False
-    observed = process_identity(pid)
+    observed = process_stat(pid)
     if observed is not None:
-        return observed != ticks
+        observed_ticks, state = observed
+        return observed_ticks != ticks or state in {'Z', 'X', 'x'}
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -1678,6 +1753,35 @@ def observe_shutdown_idle(api, session, deadline, *, recheck=False):
     raise TimeoutError('Native shutdown idle wait expired')
 
 
+def finish_unsent_dispatch_shutdown(directory, saved):
+    # Caller holds control.lock. Keep another launch out until this backend has stopped.
+    with locked(directory / 'launch.lock'):
+        session, request = saved['session_id'], saved['current_request_id']
+        observed = client(directory, manual_abort=True).cancellation_snapshot(session, request)
+        if (observed.get('request_id') != request or observed.get('session_id') != session
+                or not observed.get('current_user_request_observed') or observed.get('native_status') != 'idle'
+                or observed.get('status') != 'queued' or observed.get('execution_observed') is not False
+                or observed.get('questions') != []):
+            raise ValueError('Unsent dispatch shutdown requires a fresh exact idle staged request without execution or questions')
+        with locked(directory / 'metadata.lock'):
+            latest = read(directory)
+            guards = ('session_id', 'current_request_id', 'latest_turn', 'pending_dispatch', 'server_lifecycle',
+                      'owner_pid', 'owner_start_ticks', 'owner_pgid',
+                      'native_server_pid', 'native_server_start_ticks', 'native_server_pgid')
+            retained = latest.get('current_result') or {}
+            conflicting = (retained.get('request_id') == request and (
+                retained.get('execution_observed') or definitive_result(retained)
+                or (older_observation(retained, observed) and shutdown_work_active(retained))))
+            if (any(latest.get(key) != saved.get(key) for key in guards) or conflicting
+                    or not dispatch_proved_unsent(directory, latest)):
+                raise ValueError('Unsent dispatch shutdown proof changed; backend retained for inspection')
+            batch.sync_directory(directory / latest['pending_dispatch'])
+            latest['stop_requested'] = True
+            atomic(directory / 'metadata.json', latest)
+        signalled = signal_owned(saved, 'owner', signal.SIGTERM) or signal_owned(saved, 'native_server', signal.SIGTERM)
+        wait_for_shutdown(directory, saved, signalled, time.monotonic() + SHUTDOWN_IDLE_SECONDS)
+
+
 def finish_shutdown(directory, api, meta):
     session = meta['session_id']
     deadline = time.monotonic() + SHUTDOWN_IDLE_SECONDS
@@ -1793,6 +1897,9 @@ def main(argv=None):
                 require_timeout_receipt_settled(directory, shutdown_meta=meta if args.action == 'shutdown' else None)
                 if getattr(args, 'orphan', False):
                     shutdown_orphan(directory)
+                elif (args.action == 'shutdown' and meta.get('server_lifecycle') == 'running'
+                      and dispatch_proved_unsent(directory, meta)):
+                    finish_unsent_dispatch_shutdown(directory, meta)
                 else:
                     if args.action == 'shutdown':
                         update(directory, stop_requested=True)

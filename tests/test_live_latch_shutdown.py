@@ -2,10 +2,14 @@
 import contextlib
 import io
 import json
+import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
+from urllib.error import URLError
 
 import live_worker as live
 import worker
@@ -513,6 +517,118 @@ class LiveLatchShutdownTests(unittest.TestCase):
                     self.assertIn('status unavailable', stderr.getvalue())
                     self.assertEqual(live.status(self.directory)['text'], 'fresh partial')
                     self.assertEqual(json.loads((self.turn / 'status.json').read_text()), partial)
+
+    def test_recorded_zombie_owner_has_exited_before_reap(self):
+        with subprocess.Popen([sys.executable, '-c', 'import sys; sys.stdin.read()'], stdin=subprocess.PIPE) as owner:
+            subproc = {'owner_pid': owner.pid, 'owner_start_ticks': live.process_identity(owner.pid)}
+            self.assertIsNotNone(subproc['owner_start_ticks'])
+            self.assertFalse(live.recorded_process_exited(subproc, 'owner'))
+            owner.stdin.close()
+            os.waitid(os.P_PID, owner.pid, os.WEXITED | os.WNOWAIT)
+            self.assertEqual(live.process_stat(owner.pid), (subproc['owner_start_ticks'], 'Z'))
+            self.assertTrue(live.recorded_process_exited(subproc, 'owner'))
+        self.assertTrue(live.recorded_process_exited(subproc, 'owner'))
+        self.assertFalse(live.recorded_process_exited({'owner_pid': subproc['owner_pid']}, 'owner'))
+
+    def test_shutdown_accepts_durable_exact_idle_dispatch_refusal_without_replay(self):
+        idle = {'session_id': 's', 'request_id': 'staged', 'native_status': 'idle', 'status': 'queued',
+                'questions': [], 'execution_observed': False, 'current_user_request_observed': True}
+        outcomes = ('refused', 'lost response', 'sync failure', 'questions', 'different request',
+                    'missing native proof', 'execution observed', 'replacement')
+        for index, outcome in enumerate(outcomes):
+            with self.subTest(outcome=outcome):
+                directory = self.root / f'{index:032x}'
+                worker.private_dir(directory)
+                live.atomic(directory / 'metadata.json', {
+                    'worktree': str(self.root), 'model': 'openai/gpt-6-luna', 'reasoning': 'high',
+                    'stop_requested': False, 'server_lifecycle': 'running', 'session_id': 's',
+                    'owner_pid': 12, 'owner_start_ticks': '100', 'owner_pgid': 12,
+                    'native_server_pid': 13, 'native_server_start_ticks': '101', 'native_server_pgid': 13})
+                api = mock.Mock()
+                api.stage.return_value = ('staged', {})
+                api.snapshot.side_effect = OSError('ordinary snapshot unavailable on follow-up')
+                if outcome == 'lost response':
+                    api.dispatch.side_effect = ConnectionResetError('connection reset after send')
+                else:
+                    api.dispatch.side_effect = URLError(ConnectionRefusedError('refused on connect'))
+                api.cancellation_status.return_value = 'idle'
+                api.abort.return_value = False
+                overrides = {'questions': {'questions': ['pending']},
+                             'different request': {'request_id': 'different'},
+                             'missing native proof': {'current_user_request_observed': False},
+                             'execution observed': {'execution_observed': True}}
+
+                def snapshot(*args):
+                    if outcome == 'replacement':
+                        live.update(directory, owner_pid=42, native_server_pid=43)
+                    return {**idle, **overrides.get(outcome, {})}
+
+                api.cancellation_snapshot.side_effect = snapshot
+
+                def signal_owned(saved, kind, signum):
+                    self.assertEqual(kind, 'owner')
+                    latest = live.read(directory)
+                    self.assertTrue(latest['stop_requested'])
+                    self.assertEqual(latest['pending_dispatch'], saved['pending_dispatch'])
+                    self.assertIsNone(latest['current_result'])
+                    live.update(directory, server_lifecycle='stopped', owner_pid=None, native_server_pid=None)
+                    return True
+
+                stage_id = 'id-' + outcome
+                with (mock.patch.object(live, 'client', return_value=api), mock.patch.object(live, 'ensure_server'),
+                      mock.patch.object(worker, 'validate_worktree'),
+                      mock.patch.object(live, 'signal_owned', side_effect=signal_owned) as signalled,
+                      contextlib.redirect_stdout(io.StringIO())):
+                    reason = 'uncertain native dispatch' if outcome == 'lost response' else 'refused before sending'
+                    atomic = live.atomic
+
+                    def save(path, value):
+                        atomic(path, value)
+                        if outcome == 'sync failure' and value.get('dispatch_delivery'):
+                            raise OSError('refusal replace visible but directory sync failed')
+
+                    if outcome == 'sync failure':
+                        with (mock.patch.object(live, 'atomic', side_effect=save),
+                              self.assertRaisesRegex(OSError, 'refusal replace visible')):
+                            live.send(directory, 'task', stage_id)
+                    else:
+                        with self.assertRaisesRegex(ValueError, reason):
+                            live.send(directory, 'task', stage_id)
+                    meta = live.read(directory)
+                    turn = directory / meta['pending_dispatch']
+                    receipt = json.loads((turn / 'receipt.json').read_text())
+                    self.assertEqual(receipt['dispatch_status'], 'pending')
+                    self.assertEqual(receipt.get('dispatch_delivery'),
+                                     None if outcome == 'lost response' else 'refused_before_send')
+                    sync = worker.sync_directory
+
+                    def check_sync(path):
+                        if outcome == 'sync failure' and path == turn:
+                            raise OSError('turn sync failed')
+                        return sync(path)
+
+                    with mock.patch.object(worker, 'sync_directory', side_effect=check_sync):
+                        if outcome == 'refused':
+                            self.assertEqual(live.main(['shutdown', directory.name]), 0)
+                            signalled.assert_called_once()
+                        else:
+                            with self.assertRaisesRegex((ValueError, OSError),
+                                    'exact terminal evidence|exact idle staged request|turn sync failed|proof changed'):
+                                live.main(['shutdown', directory.name])
+                            signalled.assert_not_called()
+                    with self.assertRaisesRegex(ValueError, 'Uncertain native dispatch'):
+                        live.send(directory, 'task', stage_id)
+                    self.assertEqual(live.read(directory)['pending_dispatch'], turn.name)
+                    self.assertEqual(json.loads((turn / 'receipt.json').read_text()), receipt)
+                    self.assertIsNone(live.read(directory)['current_result'])
+                    api.stage.assert_called_once()
+                    api.dispatch.assert_called_once()
+                    if outcome == 'lost response':
+                        api.abort.assert_called_once_with('s')
+                    else:
+                        api.abort.assert_not_called()
+                    if outcome not in ('refused', 'lost response'):
+                        self.assertFalse(live.read(directory)['stop_requested'])
 
 
 if __name__ == '__main__':

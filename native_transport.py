@@ -263,6 +263,10 @@ class NativeClient:
                   'native_status': native, 'text': '', 'questions': questions,
                   'observation_started_at_ns': started_at_ns, 'observed_at_ns': observed_at_ns, 'observed_boot_id': boot_id(),
                   'execution_observed': bool(candidates)}
+        newest_user = max((message['info']['id'] for message in messages
+                           if message['info'].get('role') == 'user'), default=None)
+        if newest_user is not None and newest_user == message_id:
+            result['current_user_request_observed'] = True
         if questions:
             result['status'] = 'needs_input'
         if not candidates:
