@@ -248,6 +248,35 @@ class ReviewRegressions(unittest.TestCase):
             self.assertEqual(live.wait_result(self.directory, interrupted, 'm')['reason'], 'timeout')
         sleep.assert_not_called()
 
+    def test_wait_uses_newer_definitive_result_while_timeout_receipt_is_occupied(self):
+        interrupted = {'session_id': 's', 'request_id': 'm', 'status': 'interrupted',
+                       'observed_at_ns': 10, 'observed_boot_id': 'boot', 'text': 'partial'}
+        complete = {**interrupted, 'status': 'complete', 'observed_at_ns': 20, 'text': 'final'}
+        claim = live.TimeoutReceiptRetry(self.directory)
+        claim.prepare()
+        for retained in (
+                complete, {**complete, 'observed_boot_id': 'other'}, {**complete, 'session_id': 'other'},
+                {**complete, 'request_id': 'other'}, {**complete, 'observed_at_ns': 5},
+                {**complete, 'status': 'incomplete', 'incomplete_reason': 'dispatched_without_execution'}):
+            with self.subTest(retained=retained):
+                live.update(self.directory, current_result=interrupted)
+
+                def owner_step(seconds):
+                    with live.locked(self.directory / 'control.lock', blocking=False):
+                        live.update(self.directory, current_result=retained)
+                        if retained != complete:
+                            claim.close()
+
+                with (claim.attempt(), mock.patch.object(live, 'status', return_value=interrupted),
+                      mock.patch.object(worker, 'STATE', self.root),
+                      mock.patch.object(live.time, 'sleep', side_effect=owner_step) as sleep,
+                      contextlib.redirect_stdout(io.StringIO()) as output):
+                    self.assertEqual(live.main(['wait', self.directory.name]), 0 if retained == complete else 124)
+                sleep.assert_called_once()
+                result = json.loads(output.getvalue())
+                self.assertEqual(result['text'], 'final' if retained == complete else 'partial')
+                self.assertEqual(bool(result.get('timeout_attribution_unresolved')), retained != complete)
+
     def test_controls_do_not_stop_queued_idle_request(self):
         from argparse import Namespace
         api = mock.Mock()
@@ -539,8 +568,30 @@ class ReviewRegressions(unittest.TestCase):
         api.abort.return_value = True
         live.enforce_timeout(self.directory, api, 's')
         api.abort.assert_called_once_with('s')
-        self.assertEqual(live.read(self.directory)['request_cancellation'],
-                         {'request_id': 'm', 'timeout_seconds': 2})
+        meta = live.read(self.directory)
+        self.assertIsNone(meta.get('request_cancellation'))
+        self.assertEqual(meta['pending_timeout_cancellation'], {'request_id': 'm', 'timeout_seconds': 2})
+
+    def test_busy_timeout_ack_requires_exact_interruption_before_attribution(self):
+        busy = {'session_id': 's', 'request_id': 'm', 'status': 'running', 'native_status': 'busy'}
+        interrupted = {**busy, 'status': 'interrupted', 'native_status': 'idle', 'text': 'partial'}
+        complete = {**interrupted, 'status': 'complete'}
+        timeout = {'request_id': 'm', 'timeout_seconds': 2}
+        for observed in (busy, interrupted, complete, {**interrupted, 'session_id': 'other'},
+                         TimeoutError('confirmation unavailable')):
+            with self.subTest(observed=observed):
+                live.update(self.directory, current_result=None, request_cancellation=None,
+                            pending_timeout_cancellation=None, timeout_seconds=2, submitted_at=time.time() - 5)
+                api = mock.Mock()
+                api.cancellation_snapshot.side_effect = [busy, observed]
+                api.abort.return_value = True
+                live.enforce_timeout(self.directory, api, 's')
+                meta = live.read(self.directory)
+                self.assertEqual(meta['request_cancellation'], timeout if observed == interrupted else None)
+                self.assertEqual(meta['pending_timeout_cancellation'],
+                                 timeout if observed == busy or isinstance(observed, TimeoutError) else None)
+                api.abort.assert_called_once_with('s')
+                self.assertEqual(api.cancellation_snapshot.call_args_list, [mock.call('s', 'm')] * 2)
 
     def test_timeout_attribution_retries_qualified_interruption_without_another_abort(self):
         active = {'request_id': 'm', 'status': 'running', 'native_status': 'busy'}
@@ -556,7 +607,8 @@ class ReviewRegressions(unittest.TestCase):
                 retry = live.TimeoutReceiptRetry(self.directory)
                 self.addCleanup(retry.close)
                 api = mock.Mock()
-                api.cancellation_snapshot.side_effect = [queued, interrupted] if source == 'abort_confirmation' else [active]
+                api.cancellation_snapshot.side_effect = ([queued, interrupted] if source == 'abort_confirmation'
+                    else [active, TimeoutError('confirmation unavailable')])
 
                 def abort(session):
                     if source == 'concurrent_observer':
@@ -578,7 +630,7 @@ class ReviewRegressions(unittest.TestCase):
                 live.reconcile_owner_snapshot(self.directory, api, 's', live.read(self.directory), later, None,
                                               threading.Event(), timeout_retry=retry)
                 api.abort.assert_called_once_with('s')
-                self.assertEqual(api.cancellation_snapshot.call_count, 2 if source == 'abort_confirmation' else 1)
+                self.assertEqual(api.cancellation_snapshot.call_count, 2)
                 self.assertIsNone(retry.evidence)
                 meta = live.read(self.directory)
                 self.assertEqual(meta['request_cancellation'], timeout)
@@ -795,7 +847,7 @@ class ReviewRegressions(unittest.TestCase):
                 manual = {'request_id': 'm', 'timeout_seconds': None}
 
                 def fail_attribution(path, value):
-                    if path == self.directory / 'metadata.json' and value.get('request_cancellation') == timeout:
+                    if path == self.directory / 'metadata.json' and value.get('pending_timeout_cancellation') == timeout:
                         raise OSError('attribution write failed before replace')
                     return atomic(path, value)
 
@@ -826,7 +878,7 @@ class ReviewRegressions(unittest.TestCase):
                 self.assertEqual(json.loads((self.turn / 'status.json').read_text()), expected)
                 self.assertIsNone(live.read(self.directory).get('pending_timeout_cancellation'))
                 api.abort.assert_called_once_with('s')
-                api.cancellation_snapshot.assert_called_once_with('s', 'm')
+                self.assertEqual(api.cancellation_snapshot.call_args_list, [mock.call('s', 'm')] * 2)
 
     def test_retry_status_ack_survives_initial_metadata_write_without_reposting(self):
         retrying = {'session_id': 's', 'request_id': 'm', 'status': 'running', 'native_status': 'retry'}
@@ -834,7 +886,7 @@ class ReviewRegressions(unittest.TestCase):
         interruption = {**retrying, 'status': 'interrupted', 'native_status': 'idle', 'text': 'output'}
         timeout = {'request_id': 'm', 'timeout_seconds': 2}
         atomic = live.atomic
-        for observations in ([retrying], [queued, retrying]):
+        for observations in ([retrying, TimeoutError('confirmation unavailable')], [queued, retrying]):
             with self.subTest(observations=observations):
                 live.update(self.directory, current_result=None, request_cancellation=None,
                             pending_timeout_cancellation=None, timeout_seconds=2, submitted_at=time.time() - 5)
@@ -873,7 +925,7 @@ class ReviewRegressions(unittest.TestCase):
                 retry = live.TimeoutReceiptRetry(self.directory)
                 self.addCleanup(retry.close)
                 api = mock.Mock()
-                api.cancellation_snapshot.side_effect = [busy, fresh]
+                api.cancellation_snapshot.side_effect = [busy, busy, fresh]
                 api.abort.return_value = True
 
                 with mock.patch.object(live, 'commit_retained_timeout', side_effect=OSError('receipt write unavailable')):
@@ -931,10 +983,10 @@ class ReviewRegressions(unittest.TestCase):
         active = {**exact, 'status': 'running', 'native_status': 'busy'}
         timeout = {'request_id': 'm', 'timeout_seconds': 2}
         lock = live.locked
-        for before, after in ((queued, exact), (queued, active), (active, None),
+        for before, after in ((queued, exact), (queued, active), (active, TimeoutError('confirmation unavailable')),
                               (queued, {**active, 'execution_observed': True})):
             with self.subTest(before=before, after=after):
-                pending_dispatch = self.turn.name if after and after.get('execution_observed') else None
+                pending_dispatch = self.turn.name if isinstance(after, dict) and after.get('execution_observed') else None
                 if pending_dispatch:
                     live.atomic(self.turn / 'receipt.json', {'request_id': 'm', 'dispatch_status': 'pending'})
                 live.update(self.directory, current_result=None, request_cancellation=None,
@@ -1041,7 +1093,7 @@ class ReviewRegressions(unittest.TestCase):
             return True
 
         def fail_attribution(path, value):
-            if path == self.directory / 'metadata.json' and value.get('request_cancellation') == timeout:
+            if path == self.directory / 'metadata.json' and value.get('pending_timeout_cancellation') == timeout:
                 raise OSError('attribution write failed before replace')
             return atomic(path, value)
 
@@ -1088,13 +1140,21 @@ class ReviewRegressions(unittest.TestCase):
         retry = live.TimeoutReceiptRetry(self.directory)
         self.addCleanup(retry.close)
         owner_api = mock.Mock()
-        owner_api.abort.return_value = True
         owner_api.cancellation_snapshot.side_effect = [{'request_id': 'm', 'status': 'queued', 'native_status': 'idle'}, interrupted]
         caller_api = mock.Mock()
         caller_api.abort.return_value = False
         caller_api.cancellation_status.return_value = 'idle'
         caller_api.cancellation_snapshot.return_value = interrupted
         sync_directory = worker.sync_directory
+        durable_text = worker.durable_text
+
+        def abort_with_racing_receipt(session):
+            # The observer's first write succeeds before the owner tries to refresh result.txt.
+            with mock.patch.object(worker, 'durable_text', side_effect=durable_text):
+                live.remember(self.directory, interrupted)
+            return True
+
+        owner_api.abort.side_effect = abort_with_racing_receipt
 
         def stop(*args):
             live.update(self.directory, server_lifecycle='stopped')
@@ -1148,7 +1208,7 @@ class ReviewRegressions(unittest.TestCase):
         live.update(self.directory, timeout_seconds=2, submitted_at=time.time() - 5,
                     pending_timeout_cancellation=timeout)
         api = mock.Mock()
-        api.cancellation_snapshot.side_effect = [grace, active]
+        api.cancellation_snapshot.side_effect = [grace, active, active]
         api.abort.return_value = True
 
         live.enforce_timeout(self.directory, api, 's')
@@ -1159,7 +1219,8 @@ class ReviewRegressions(unittest.TestCase):
         api.abort.assert_called_once_with('s')
         live.remember(self.directory, active)
         self.assertEqual(live.read(self.directory)['current_result'], active)
-        self.assertEqual(live.read(self.directory)['request_cancellation'], timeout)
+        self.assertIsNone(live.read(self.directory).get('request_cancellation'))
+        self.assertEqual(live.read(self.directory)['pending_timeout_cancellation'], timeout)
 
         starting_execution = {**active, 'status': 'queued', 'native_status': 'idle'}
         live.remember(self.directory, grace)
@@ -1177,13 +1238,14 @@ class ReviewRegressions(unittest.TestCase):
         self.assertEqual(live.read(self.directory)['current_result'], error)
         self.assertIsNone(live.read(self.directory)['pending_timeout_cancellation'])
 
-    def test_timeout_retries_after_queued_idle_ack_and_attributes_when_running(self):
+    def test_timeout_retries_after_queued_idle_ack_and_attributes_only_when_interrupted(self):
         live.update(self.directory, timeout_seconds=2, submitted_at=time.time() - 5)
         api = mock.Mock()
         api.cancellation_snapshot.side_effect = [
             {'request_id': 'm', 'status': 'queued', 'native_status': 'idle'},
             {'request_id': 'm', 'status': 'queued', 'native_status': 'idle'},
             {'request_id': 'm', 'status': 'running', 'native_status': 'busy'},
+            {'request_id': 'm', 'status': 'interrupted', 'native_status': 'idle'},
         ]
         api.abort.return_value = True
 
@@ -1263,7 +1325,8 @@ class ReviewRegressions(unittest.TestCase):
         queued = {'request_id': 'm', 'status': 'queued', 'native_status': 'idle'}
         running = {'request_id': 'm', 'status': 'running', 'native_status': 'busy'}
         api = mock.Mock()
-        api.cancellation_snapshot.side_effect = [queued, ValueError('confirmation unavailable'), queued, queued, running]
+        api.cancellation_snapshot.side_effect = [
+            queued, ValueError('confirmation unavailable'), queued, queued, running, {**queued, 'status': 'interrupted'}]
         api.abort.return_value = True
 
         live.enforce_timeout(self.directory, api, 's')
@@ -1562,7 +1625,9 @@ class ReviewRegressions(unittest.TestCase):
                 if source == 'retained':
                     result = interruption
                     api = mock.Mock()
-                    api.cancellation_snapshot.return_value = {'request_id': 'm', 'status': 'running'}
+                    api.cancellation_snapshot.side_effect = [
+                        {'request_id': 'm', 'status': 'running', 'native_status': 'busy'},
+                        TimeoutError('confirmation unavailable')]
 
                     def abort(session):
                         live.remember(self.directory, interruption)
@@ -1650,6 +1715,7 @@ class ReviewRegressions(unittest.TestCase):
         api.abort.return_value = True
         api.cancellation_snapshot.side_effect = [
             {'request_id': 'm', 'status': 'queued', 'native_status': 'idle'},
+            {'request_id': 'm', 'status': 'running', 'native_status': 'busy'},
             {'request_id': 'm', 'status': 'running', 'native_status': 'busy'},
         ]
         with (mock.patch.object(worker, 'STATE', self.root), mock.patch.object(live, 'client', return_value=api),
@@ -1922,8 +1988,10 @@ class ReviewRegressions(unittest.TestCase):
 
         live.enforce_timeout(self.directory, api, 's')
 
-        self.assertEqual(api.mock_calls, [mock.call.cancellation_snapshot('s', 'm'), mock.call.abort('s')])
-        self.assertEqual(live.read(self.directory)['request_cancellation'],
+        self.assertEqual(api.mock_calls, [mock.call.cancellation_snapshot('s', 'm'), mock.call.abort('s'),
+                                         mock.call.cancellation_snapshot('s', 'm')])
+        self.assertIsNone(live.read(self.directory).get('request_cancellation'))
+        self.assertEqual(live.read(self.directory)['pending_timeout_cancellation'],
             {'request_id': 'm', 'timeout_seconds': 2})
 
     def test_timeout_preserves_definitive_result_or_unexpired_provisional_idle(self):
@@ -2482,6 +2550,31 @@ class ReviewRegressions(unittest.TestCase):
                 self.assertEqual(meta['request_cancellation'], None if ambiguous else pending)
                 self.assertEqual(meta['current_result'].get('reason'), None if ambiguous else 'timeout')
                 api.abort.assert_called_once_with('s')
+
+    def test_transmitted_manual_abort_does_not_relabel_concurrent_interruption(self):
+        pending = {'request_id': 'm', 'timeout_seconds': 2}
+        active = {'session_id': 's', 'request_id': 'm', 'status': 'running', 'native_status': 'busy'}
+        interrupted = {**active, 'status': 'interrupted', 'native_status': 'idle', 'text': 'partial'}
+        live.update(self.directory, current_result=None, pending_timeout_cancellation=pending)
+        api = mock.Mock()
+        api.abort.return_value = True
+
+        def snapshot(session, request_id):
+            if api.abort.called:
+                # The earlier running read returns after another observer retained interruption.
+                live.remember(self.directory, interrupted)
+            return active
+
+        api.cancellation_snapshot.side_effect = snapshot
+        with live.locked(self.directory / 'control.lock'):
+            live.cancel_request(self.directory, api, 's', live.read(self.directory))
+        latest = live.read(self.directory)
+        self.assertIsNone(latest.get('request_cancellation'))
+        self.assertIsNone(latest.get('pending_timeout_cancellation'))
+        self.assertEqual(latest['manual_abort_uncertain'], 'm')
+        self.assertEqual(latest['current_result'], interrupted)
+        self.assertEqual(json.loads((self.turn / 'status.json').read_text()), interrupted)
+        api.abort.assert_called_once_with('s')
 
     def test_failed_prepare_rollback_preserves_ambiguity_if_both_replaces_are_visible(self):
         pending = {'request_id': 'm', 'timeout_seconds': 2}
