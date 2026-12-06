@@ -156,6 +156,82 @@ class LiveLatchShutdownTests(unittest.TestCase):
                         self.assertEqual(live.read(self.directory)['server_lifecycle'], 'running')
                         self.assertEqual(live.read(self.directory)['current_result'], retained)
 
+    def test_shutdown_retains_complete_and_failed_results_before_optional_projections(self):
+        atomic = live.atomic
+        durable_text = worker.durable_text
+        result_text = self.turn / 'result.txt'
+        status_path = self.turn / 'status.json'
+        for state in ('complete', 'failed'):
+            with self.subTest(state=state):
+                result = {'request_id': 'm', 'status': state, 'native_status': 'idle',
+                          'text': f'{state} output', 'execution_observed': True}
+                if state == 'failed':
+                    result['error'] = {'name': 'FixtureFailure', 'data': {'message': 'details retained'}}
+                live.update(self.directory, current_result=None, server_lifecycle='running', stop_requested=False,
+                            worktree=str(self.root), model='openai/gpt-6-luna', reasoning='high')
+                api = mock.Mock()
+                api.abort.return_value = False
+                api.cancellation_status.return_value = 'idle'
+                api.cancellation_snapshot.return_value = result
+                api.snapshot.return_value = result
+                api.stage.return_value = ('next', {})
+
+                def fail_metadata(path, value):
+                    if path.name == 'metadata.json' and value.get('current_result') == result:
+                        raise OSError('terminal metadata write failed')
+                    return atomic(path, value)
+
+                def fail_status(path, value):
+                    if path == status_path:
+                        self.assertEqual(live.read(self.directory)['current_result'], result)
+                        raise OSError('status projection failed')
+                    return atomic(path, value)
+
+                def fail_text(path, text):
+                    if path == result_text:
+                        self.assertEqual(live.read(self.directory)['current_result'], result)
+                        raise OSError('text projection failed')
+                    return durable_text(path, text)
+
+                def signal(*args):
+                    self.assertEqual(live.read(self.directory)['current_result'], result)
+                    live.update(self.directory, server_lifecycle='stopped')
+                    return True
+
+                def launch(*args):
+                    live.update(self.directory, server_lifecycle='running', stop_requested=False)
+
+                with (mock.patch.object(live, 'client', return_value=api),
+                      mock.patch.object(live, 'ensure_server', side_effect=launch),
+                      mock.patch.object(worker, 'validate_worktree'),
+                      mock.patch.object(live, 'signal_owned', side_effect=signal) as stopped,
+                      contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as errors):
+                    with (mock.patch.object(live, 'atomic', side_effect=fail_metadata),
+                          self.assertRaisesRegex(ValueError, 'final terminal result.*terminal metadata write failed')):
+                        live.main(['shutdown', self.directory.name])
+                    stopped.assert_not_called()
+                    self.assertIsNone(live.read(self.directory)['current_result'])
+                    with (mock.patch.object(live, 'atomic', side_effect=fail_status),
+                          mock.patch.object(worker, 'durable_text', side_effect=fail_text)):
+                        self.assertEqual(live.main(['shutdown', self.directory.name]), 0)
+                        stopped.assert_called_once()
+                        self.assertIn('status projection failed', errors.getvalue())
+                        self.assertIn('text projection failed', errors.getvalue())
+                        status = live.status(self.directory)
+                        self.assertEqual({key: status[key] for key in result}, result)
+                        with self.assertRaisesRegex(ValueError, 'no task was staged'):
+                            live.send(self.directory, 'new task', f'new-{state}')
+                        api.stage.assert_not_called()
+                    self.assertEqual(live.status(self.directory)['text'], result['text'])
+                    self.assertEqual(result_text.read_text(), result['text'])
+                    self.assertEqual(json.loads(status_path.read_text()), result)
+                    api.stage.return_value = (f'next-{state}', {})
+                    self.assertEqual(live.send(self.directory, 'new task', f'new-{state}')['request_id'], f'next-{state}')
+                    self.assertEqual(json.loads(status_path.read_text()), result)
+                    self.assertEqual(live.read(self.directory)['current_request_id'], f'next-{state}')
+                # The other subtest starts with the same original worker cursor.
+                live.update(self.directory, current_request_id='m', latest_turn=self.turn.name)
+
     def test_shutdown_does_not_signal_without_idle_confirmation(self):
         api = mock.Mock()
         api.abort.return_value = False
@@ -289,6 +365,39 @@ class LiveLatchShutdownTests(unittest.TestCase):
                 else:
                     self.assertIsNone(meta['request_cancellation'])
                     self.assertEqual(meta['current_result'], retained)
+
+    def test_stopped_cancel_preserves_qualified_timeout_when_dispatch_confirmation_fails(self):
+        pending = {'request_id': 'm', 'timeout_seconds': 2}
+        interrupted = {'request_id': 'm', 'status': 'interrupted', 'text': 'partial',
+                       'execution_observed': True}
+        live.remember(self.directory, interrupted)
+        live.update(self.directory, server_lifecycle='stopped', pending_timeout_cancellation=pending,
+                    pending_dispatch=self.turn.name)
+        receipt = self.turn / 'receipt.json'
+        live.atomic(receipt, {'request_id': 'm', 'dispatch_status': 'pending'})
+        atomic = live.atomic
+
+        def fail_confirmation(path, value):
+            if path == receipt:
+                raise OSError('dispatch receipt unavailable')
+            return atomic(path, value)
+
+        with (mock.patch.object(live, 'client') as client, contextlib.redirect_stdout(io.StringIO())):
+            with (mock.patch.object(live, 'atomic', side_effect=fail_confirmation),
+                  self.assertRaisesRegex(ValueError, 'pending timeout was retained.*dispatch receipt unavailable')):
+                live.main(['cancel', self.directory.name])
+            meta = live.read(self.directory)
+            self.assertEqual(meta['pending_timeout_cancellation'], pending)
+            self.assertEqual(meta['pending_dispatch'], self.turn.name)
+            self.assertEqual(meta['current_result'], interrupted)
+            self.assertEqual(live.main(['cancel', self.directory.name]), 0)
+
+        client.assert_not_called()
+        meta = live.read(self.directory)
+        self.assertEqual(meta['request_cancellation'], pending)
+        self.assertIsNone(meta['pending_timeout_cancellation'])
+        self.assertIsNone(meta['pending_dispatch'])
+        self.assertEqual(meta['current_result'], {**interrupted, **live.batch.timeout_diagnostic(2)})
 
     def test_stopped_cancel_does_not_touch_replacement_cursor(self):
         pending = {'request_id': 'm', 'timeout_seconds': 2}

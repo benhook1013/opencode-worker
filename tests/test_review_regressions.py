@@ -472,6 +472,40 @@ class ReviewRegressions(unittest.TestCase):
                 api.abort.assert_called_once_with('s')
                 api.cancellation_snapshot.assert_called_once_with('s', 'm')
 
+    def test_retry_status_ack_survives_initial_metadata_write_without_reposting(self):
+        retrying = {'session_id': 's', 'request_id': 'm', 'status': 'running', 'native_status': 'retry'}
+        queued = {**retrying, 'status': 'queued', 'native_status': 'idle'}
+        interruption = {**retrying, 'status': 'interrupted', 'native_status': 'idle', 'text': 'output'}
+        timeout = {'request_id': 'm', 'timeout_seconds': 2}
+        atomic = live.atomic
+        for observations in ([retrying], [queued, retrying]):
+            with self.subTest(observations=observations):
+                live.update(self.directory, current_result=None, request_cancellation=None,
+                            pending_timeout_cancellation=None, timeout_seconds=2, submitted_at=time.time() - 5)
+                retry = live.TimeoutReceiptRetry(self.directory)
+                self.addCleanup(retry.close)
+                api = mock.Mock()
+                api.cancellation_snapshot.side_effect = observations
+                api.abort.return_value = True
+
+                def fail_metadata(path, value):
+                    if path.name == 'metadata.json':
+                        raise OSError('metadata unavailable before replace')
+                    return atomic(path, value)
+
+                with (mock.patch.object(live, 'atomic', side_effect=fail_metadata),
+                      self.assertRaisesRegex(OSError, 'metadata unavailable before replace')):
+                    live.enforce_timeout(self.directory, api, 's', timeout_retry=retry)
+                self.assertIsNone(retry.evidence['result'])
+                live.enforce_timeout(self.directory, api, 's', timeout_retry=retry)
+                self.assertIsNone(live.read(self.directory)['request_cancellation'])
+                self.assertEqual(live.read(self.directory)['pending_timeout_cancellation'], timeout)
+                live.remember(self.directory, interruption)
+                self.assertEqual(live.read(self.directory)['current_result'], {
+                    **interruption, **live.batch.timeout_diagnostic(2)})
+                api.abort.assert_called_once_with('s')
+                self.assertEqual(api.cancellation_snapshot.call_count, len(observations))
+
     def test_failed_busy_receipt_retry_enforces_only_fresh_exact_active_work(self):
         busy = {'request_id': 'm', 'status': 'running', 'native_status': 'busy'}
         interrupted = {'request_id': 'm', 'status': 'interrupted', 'native_status': 'idle', 'text': 'partial'}
@@ -1979,6 +2013,45 @@ class ReviewRegressions(unittest.TestCase):
             api.abort.assert_not_called()
             live.cancel_request(self.directory, api, 's', live.read(self.directory))
         api.abort.assert_called_once_with('s')
+
+    def test_manual_abort_does_not_clear_observed_timeout_when_authoritative_retention_fails(self):
+        pending = {'request_id': 'm', 'timeout_seconds': 2}
+        prior = {'request_id': 'm', 'status': 'running'}
+        interrupted = {'request_id': 'm', 'status': 'interrupted', 'native_status': 'idle',
+                       'text': 'partial', 'error': {'name': 'MessageAbortedError'}}
+        expected = {**interrupted, **live.batch.timeout_diagnostic(2)}
+        live.remember(self.directory, prior)
+        live.update(self.directory, pending_timeout_cancellation=pending)
+        api = mock.Mock()
+        api.cancellation_snapshot.return_value = interrupted
+        atomic = live.atomic
+
+        def fail_proven_retention(path, value):
+            if path.name == 'metadata.json' and value.get('current_result') == expected:
+                raise OSError('qualified interruption write failed')
+            return atomic(path, value)
+
+        def abort(session):
+            self.assertEqual(live.read(self.directory)['current_result'], expected)
+            return False
+
+        api.abort.side_effect = abort
+        with live.locked(self.directory / 'control.lock'):
+            with (mock.patch.object(live, 'atomic', side_effect=fail_proven_retention),
+                  self.assertRaisesRegex(ValueError, 'native abort was not sent: qualified interruption write failed')):
+                live.cancel_request(self.directory, api, 's', live.read(self.directory))
+            api.abort.assert_not_called()
+            meta = live.read(self.directory)
+            self.assertEqual(meta['current_result'], prior)
+            self.assertEqual(meta['pending_timeout_cancellation'], pending)
+            live.cancel_request(self.directory, api, 's', meta)
+
+        self.assertEqual(live.read(self.directory)['request_cancellation'], pending)
+        self.assertEqual(json.loads((self.turn / 'status.json').read_text()), expected)
+        self.assertEqual((self.turn / 'result.txt').read_text(), 'partial')
+        api.abort.assert_called_once_with('s')
+        self.assertEqual(api.cancellation_snapshot.call_args_list, [mock.call('s', 'm')] * 2)
+        api.snapshot.assert_not_called()
 
     def test_distinct_send_requires_repair_of_explicit_interruption_text(self):
         api = mock.Mock()
