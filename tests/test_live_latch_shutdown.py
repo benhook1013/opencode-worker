@@ -531,6 +531,8 @@ class LiveLatchShutdownTests(unittest.TestCase):
 
                 def signal_backend(saved, kind, sig):
                     self.assertEqual(kind, 'native_server')
+                    with self.assertRaises(BlockingIOError), live.locked(self.directory / 'metadata.lock', blocking=False):
+                        pass
                     meta = live.read(self.directory)
                     self.assertEqual(meta['current_result'], expected)
                     self.assertEqual(meta['pending_timeout_cancellation'], pending)
@@ -668,6 +670,30 @@ class LiveLatchShutdownTests(unittest.TestCase):
                         api.abort.assert_not_called()
                     if outcome not in ('refused', 'lost response'):
                         self.assertFalse(live.read(directory)['stop_requested'])
+
+    def test_orphan_shutdown_rechecks_exact_backend_and_owner_under_receipt_lock(self):
+        for changed in ('native PID', 'owner PID', 'owner exit proof'):
+            with self.subTest(changed=changed):
+                live.update(self.directory, server_lifecycle='running', owner_pid=12, owner_start_ticks='100',
+                            owner_pgid=12, native_server_pid=13, native_server_start_ticks='101', native_server_pgid=13)
+                api = mock.Mock()
+
+                def snapshot(*args):
+                    if changed == 'native PID':
+                        live.update(self.directory, native_server_pid=42)
+                    elif changed == 'owner PID':
+                        live.update(self.directory, owner_pid=43)
+                    return {'session_id': 's', 'request_id': 'm', 'status': 'incomplete', 'native_status': 'idle',
+                            'incomplete_reason': 'dispatched_without_execution', 'text': 'partial'}
+
+                api.cancellation_snapshot.side_effect = snapshot
+                with (mock.patch.object(live, 'client', return_value=api),
+                      mock.patch.object(live, 'recorded_process_exited', side_effect=[True, changed != 'owner exit proof']),
+                      mock.patch.object(live, 'signal_owned') as signal,
+                      self.assertRaisesRegex(ValueError, 'Exact orphan backend or its confirmed request changed')):
+                    live.main(['shutdown', self.directory.name, '--orphan'])
+                signal.assert_not_called()
+                self.assertIsNone(live.read(self.directory).get('current_result'))
 
 
 if __name__ == '__main__':

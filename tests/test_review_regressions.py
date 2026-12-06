@@ -686,6 +686,59 @@ class ReviewRegressions(unittest.TestCase):
                 api.abort.assert_called_once_with('s')
                 self.assertEqual(api.cancellation_snapshot.call_args_list, [mock.call('s', 'm')] * 2)
 
+    def test_terminal_assistant_while_native_active_still_gets_unattributed_deadline_abort(self):
+        timeout = {'request_id': 'm', 'timeout_seconds': 2}
+        for status in ('failed', 'interrupted'):
+            for native_status in ('busy', 'retry'):
+                with self.subTest(status=status, native_status=native_status):
+                    active = {'session_id': 's', 'request_id': 'm', 'status': status, 'native_status': native_status,
+                              'text': 'assistant already stopped', 'observed_at_ns': 10, 'observed_boot_id': 'boot'}
+                    idle = {**active, 'native_status': 'idle', 'observed_at_ns': 20}
+                    live.update(self.directory, current_result=active, request_cancellation=None,
+                                pending_timeout_cancellation=None, timeout_seconds=2, submitted_at=time.time() - 5)
+                    api = mock.Mock()
+                    api.cancellation_snapshot.side_effect = [active, idle]
+                    api.abort.return_value = True
+                    live.enforce_timeout(self.directory, api, 's')
+                    self.assertIsNone(live.read(self.directory).get('pending_timeout_cancellation'))
+                    self.assertIsNone(live.read(self.directory).get('request_cancellation'))
+                    api.abort.assert_called_once_with('s')
+                    live.enforce_timeout(self.directory, api, 's')
+                    self.assertEqual(live.read(self.directory)['current_result'], idle)
+                    self.assertIsNone(live.read(self.directory).get('request_cancellation'))
+                    api.abort.assert_called_once_with('s')
+
+                    live.update(self.directory, pending_timeout_cancellation=timeout)
+                    live.remember(self.directory, {**active, 'observed_at_ns': 30})
+                    meta = live.read(self.directory)
+                    self.assertEqual(meta['pending_timeout_cancellation'], timeout)
+                    self.assertIsNone(meta.get('request_cancellation'))
+
+    def test_busy_terminal_deadline_enforcement_survives_failed_retry_receipt_write(self):
+        queued = {'session_id': 's', 'request_id': 'm', 'status': 'queued', 'native_status': 'idle'}
+        interruption = {**queued, 'status': 'interrupted', 'text': 'prior qualified output'}
+        assistant_stopped = {**interruption, 'native_status': 'retry', 'text': 'still active'}
+        live.update(self.directory, timeout_seconds=2, submitted_at=time.time() - 5)
+        retry = live.TimeoutReceiptRetry(self.directory)
+        self.addCleanup(retry.close)
+        api = mock.Mock()
+        api.abort.return_value = True
+        api.cancellation_snapshot.side_effect = [queued, interruption, assistant_stopped]
+        atomic = live.atomic
+
+        def fail_metadata(path, data):
+            if path.name == 'metadata.json':
+                raise OSError('receipt write failed')
+            atomic(path, data)
+
+        with mock.patch.object(live, 'atomic', side_effect=fail_metadata):
+            for expected_posts in (1, 2):
+                with self.assertRaisesRegex(OSError, 'receipt write failed'):
+                    live.enforce_timeout(self.directory, api, 's', timeout_retry=retry)
+                self.assertEqual(api.abort.call_count, expected_posts)
+                self.assertEqual(retry.evidence['result'], interruption)
+                self.assertIsNone(live.read(self.directory).get('request_cancellation'))
+
     def test_timeout_attribution_retries_qualified_interruption_without_another_abort(self):
         active = {'request_id': 'm', 'status': 'running', 'native_status': 'busy'}
         queued = {'request_id': 'm', 'status': 'queued', 'native_status': 'idle'}
@@ -1011,7 +1064,9 @@ class ReviewRegressions(unittest.TestCase):
         busy = {'request_id': 'm', 'status': 'running', 'native_status': 'busy'}
         interrupted = {'request_id': 'm', 'status': 'interrupted', 'native_status': 'idle', 'text': 'partial'}
         complete = {**interrupted, 'status': 'complete'}
-        for fresh in (busy, interrupted, complete, {**busy, 'request_id': 'other'}, OSError('unavailable')):
+        assistant_stopped = {**interrupted, 'native_status': 'retry'}
+        for fresh in (busy, assistant_stopped, interrupted, complete, {**busy, 'request_id': 'other'},
+                      OSError('unavailable')):
             with self.subTest(fresh=fresh):
                 live.update(self.directory, current_result=None, request_cancellation=None,
                             pending_timeout_cancellation=None, timeout_seconds=2, submitted_at=time.time() - 5)
@@ -1028,7 +1083,8 @@ class ReviewRegressions(unittest.TestCase):
                     with self.assertRaisesRegex(OSError, 'receipt write unavailable'):
                         live.enforce_timeout(self.directory, api, 's', timeout_retry=retry)
 
-                self.assertEqual(api.abort.call_count, 2 if fresh == busy or isinstance(fresh, OSError) else 1)
+                self.assertEqual(api.abort.call_count, 2 if fresh in (busy, assistant_stopped)
+                                 or isinstance(fresh, OSError) else 1)
                 self.assertIsNone(live.read(self.directory)['request_cancellation'])
                 self.assertIsNone(live.read(self.directory)['pending_timeout_cancellation'])
                 if fresh == interrupted:
@@ -1526,7 +1582,7 @@ class ReviewRegressions(unittest.TestCase):
         self.assertEqual(live.status(self.directory)['reason'], 'timeout')
         self.assertIsNone(live.read(self.directory)['pending_dispatch'])
 
-    def test_explicit_abort_disqualifies_unresolved_queued_timeout(self):
+    def test_competing_manual_abort_preserves_unresolved_queued_timeout_without_attribution(self):
         queued = {'request_id': 'm', 'status': 'queued', 'native_status': 'idle'}
         interrupted = {'request_id': 'm', 'status': 'interrupted', 'native_status': 'idle'}
 
@@ -1544,7 +1600,7 @@ class ReviewRegressions(unittest.TestCase):
                     live.atomic(self.turn / 'receipt.json', {'request_id': receipt_request, 'dispatch_status': 'pending'})
                 live.update(self.directory, timeout_seconds=2, submitted_at=time.time() - 5,
                             current_result=None, request_cancellation=None, stop_requested=False,
-                            server_lifecycle='running', pending_dispatch=pending_dispatch)
+                            server_lifecycle='running', pending_dispatch=pending_dispatch, manual_abort_uncertain=None)
                 api = mock.Mock()
                 api.cancellation_snapshot.side_effect = [queued, OSError('confirmation unavailable')]
                 api.abort.return_value = True
@@ -1574,11 +1630,21 @@ class ReviewRegressions(unittest.TestCase):
                         self.assertEqual(live.main([action, self.directory.name]), 0)
 
                 meta = live.read(self.directory)
-                self.assertEqual(meta['request_cancellation'], {'request_id': 'm', 'timeout_seconds': None})
+                self.assertIsNone(meta['request_cancellation'])
                 self.assertEqual(meta.get('pending_dispatch'), pending_dispatch)
-                self.assertIsNone(meta.get('pending_timeout_cancellation'))
+                self.assertEqual(meta['pending_timeout_cancellation'], {'request_id': 'm', 'timeout_seconds': 2})
+                self.assertEqual(meta['manual_abort_uncertain'], 'm')
                 self.assertEqual(json.loads((self.turn / 'status.json').read_text()), interrupted)
                 api.snapshot.assert_not_called()
+                if not pending_dispatch:
+                    live.update(self.directory, server_lifecycle='stopped')
+                    with (mock.patch.object(worker, 'STATE', self.root), contextlib.redirect_stdout(io.StringIO())):
+                        self.assertEqual(live.main(['cancel', self.directory.name]), 0)
+                    meta = live.read(self.directory)
+                    self.assertIsNone(meta['pending_timeout_cancellation'])
+                    self.assertIsNone(meta['manual_abort_uncertain'])
+                    self.assertIsNone(meta['request_cancellation'])
+                    self.assertEqual(meta['current_result'], interrupted)
 
     def test_explicit_abort_preserves_proven_queued_timeout(self):
         interrupted = {'request_id': 'm', 'status': 'interrupted', 'text': 'partial output',
@@ -2357,13 +2423,25 @@ class ReviewRegressions(unittest.TestCase):
             complete = {**prior, 'status': 'complete', 'observed_at_ns': 30}
             complete.pop('incomplete_reason')
             api.snapshot.return_value = complete
-            api.cancellation_snapshot.return_value = {**target, 'current_user_request_observed': False}
+            late_prior = prior
+            late_target = target
+
+            def read_native(session, request):
+                with live.locked(self.directory / 'metadata.lock', blocking=False):
+                    pass
+                return late_prior if request == 'm' else late_target
+
+            api.cancellation_snapshot.side_effect = read_native
+            with self.assertRaisesRegex(ValueError, 'definitive idle result'):
+                live.send(self.directory, task, 'key')
+            late_prior = complete
+            late_target = {**target, 'current_user_request_observed': False}
             with self.assertRaisesRegex(ValueError, 'exact idle native task'):
                 live.send(self.directory, task, 'key')
             self.assertEqual(json.loads(path.read_text()), receipt)
             self.assertEqual(live.read(self.directory)['current_request_id'], 'm')
 
-            api.cancellation_snapshot.return_value = target
+            late_target = target
             sync = worker.sync_directory
 
             def fail_retry_sync(p):
@@ -2371,11 +2449,25 @@ class ReviewRegressions(unittest.TestCase):
                     raise OSError('staged proof sync failed')
                 sync(p)
 
+            api.cancellation_snapshot.reset_mock()
             with (mock.patch.object(worker, 'sync_directory', side_effect=fail_retry_sync),
                   self.assertRaisesRegex(OSError, 'staged proof sync failed')):
                 live.send(self.directory, task, 'key')
+            api.cancellation_snapshot.assert_not_called()
             self.assertEqual(json.loads(path.read_text()), receipt)
             api.dispatch.assert_not_called()
+
+            def racing_native(session, request):
+                if request == 'staged':
+                    live.update(self.directory, current_result={**complete, 'text': 'other definitive result'})
+                return read_native(session, request)
+
+            api.cancellation_snapshot.side_effect = racing_native
+            with self.assertRaisesRegex(ValueError, 'native dispatch was not sent'):
+                live.send(self.directory, task, 'key')
+            self.assertEqual(json.loads(path.read_text()), receipt)
+            api.dispatch.assert_not_called()
+            live.update(self.directory, current_result=complete)
 
             def dispatch(*args):
                 saved = json.loads(path.read_text())
@@ -2384,12 +2476,24 @@ class ReviewRegressions(unittest.TestCase):
                 self.assertEqual(live.read(self.directory)['pending_dispatch'], path.parent.name)
 
             api.dispatch.side_effect = dispatch
+            api.cancellation_snapshot.side_effect = read_native
+            api.cancellation_snapshot.reset_mock()
             self.assertEqual(live.send(self.directory, task, 'key')['request_id'], 'staged')
+            self.assertEqual(api.cancellation_snapshot.call_args_list, [mock.call('s', 'm'), mock.call('s', 'staged')])
             duplicate = live.send(self.directory, task, 'key')
             self.assertTrue(duplicate['already_submitted'])
             self.assertNotIn('staged_dispatch', duplicate)
         api.stage.assert_called_once()
         api.dispatch.assert_called_once_with('s', 'staged', payload)
+
+    def test_staged_request_does_not_inherit_prior_direct_assistant_result(self):
+        messages = [
+            {'info': {'id': '01', 'role': 'user'}, 'parts': []},
+            {'info': {'id': '02', 'role': 'user'}, 'parts': []},
+            {'info': {'id': '03', 'role': 'assistant', 'parentID': '01'},
+             'parts': [{'type': 'text', 'text': 'earlier output finished after staging'}]},
+        ]
+        self.assertEqual(transport.request_assistants(messages, '02'), [])
 
     def test_consuming_ready_receipt_failure_leaves_existing_no_replay_fence(self):
         prior = {'session_id': 's', 'request_id': 'm', 'status': 'complete', 'native_status': 'idle', 'text': 'prior'}
@@ -2858,11 +2962,35 @@ class ReviewRegressions(unittest.TestCase):
             live.cancel_request(self.directory, api, 's', live.read(self.directory))
         latest = live.read(self.directory)
         self.assertIsNone(latest.get('request_cancellation'))
-        self.assertIsNone(latest.get('pending_timeout_cancellation'))
+        self.assertEqual(latest['pending_timeout_cancellation'], pending)
         self.assertEqual(latest['manual_abort_uncertain'], 'm')
         self.assertEqual(latest['current_result'], interrupted)
         self.assertEqual(json.loads((self.turn / 'status.json').read_text()), interrupted)
         api.abort.assert_called_once_with('s')
+
+    def test_newer_interruption_keeps_competing_evidence_if_observer_settled_an_earlier_result_during_post(self):
+        pending = {'request_id': 'm', 'timeout_seconds': 2}
+        active = {'session_id': 's', 'request_id': 'm', 'status': 'running', 'native_status': 'busy',
+                  'observed_at_ns': 10, 'observed_boot_id': 'boot'}
+        completed = {**active, 'status': 'complete', 'native_status': 'idle', 'observed_at_ns': 20}
+        interrupted = {**completed, 'status': 'interrupted', 'observed_at_ns': 30, 'text': 'newer partial'}
+        live.update(self.directory, current_result=active, pending_timeout_cancellation=pending)
+        api = mock.Mock()
+        api.cancellation_snapshot.side_effect = [active, interrupted]
+
+        def abort(session):
+            live.remember(self.directory, completed)
+            self.assertIsNone(live.read(self.directory).get('pending_timeout_cancellation'))
+            return True
+
+        api.abort.side_effect = abort
+        with live.locked(self.directory / 'control.lock'):
+            live.cancel_request(self.directory, api, 's', live.read(self.directory))
+        latest = live.read(self.directory)
+        self.assertEqual(latest['current_result'], interrupted)
+        self.assertEqual(latest['pending_timeout_cancellation'], pending)
+        self.assertEqual(latest['manual_abort_uncertain'], 'm')
+        self.assertIsNone(latest.get('request_cancellation'))
 
     def test_failed_prepare_rollback_preserves_ambiguity_if_both_replaces_are_visible(self):
         pending = {'request_id': 'm', 'timeout_seconds': 2}
@@ -3126,7 +3254,8 @@ class ReviewRegressions(unittest.TestCase):
             with worker.credit_lock():
                 worker.credit_save(False, None)
             with mock.patch.object(worker, 'durable_text', side_effect=OSError('text projection failed')):
-                live.retain_orphan_result(self.directory, live.read(self.directory), partial)
+                with live.locked(self.directory / 'metadata.lock'):
+                    live.retain_orphan_result(self.directory, live.read(self.directory), partial)
                 self.assertEqual(live.read(self.directory)['current_result'], partial)
                 with self.assertRaisesRegex(ValueError, 'Could not retain incomplete result.*no task was staged'):
                     live.send(self.directory, 'new task', 'new')
