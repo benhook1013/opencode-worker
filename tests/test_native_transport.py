@@ -448,13 +448,14 @@ class NativeServerTests(unittest.TestCase):
         directory = self.root / ('e' * 32)
         directory.mkdir(mode=0o700)
         settings = transport.live_settings(self.settings, allow_commands=True,
-            shell_plugin=(ROOT / 'command_environment.js').as_uri())
+            shell_plugin=(self.root / 'retired-prefix/command_environment.js').as_uri())
         live.atomic(directory / 'settings.json', settings)
         (directory / 'server-auth').write_text('f' * 43)
         (directory / 'server-auth').chmod(0o600)
         live.atomic(directory / 'metadata.json', {'backend': 'native-server', 'run_id': directory.name,
             'worktree': str(self.project), 'model': 'openai/gpt-6-luna', 'reasoning': 'high',
-            'allow_commands': True, 'server_lifecycle': 'new', 'idle_reap_seconds': 0.1})
+            'allow_commands': True, 'server_lifecycle': 'new', 'idle_reap_seconds': 0.1,
+            'settings_sha256': live.settings_digest(settings)})
         context = multiprocessing.get_context('fork')
         def launch_owner():
             # Match ensure_server: clear the previous owner's stop flag before launch.
@@ -526,6 +527,8 @@ class NativeServerTests(unittest.TestCase):
         self.assertEqual(sum(p.get('text') == 'Run only the fixture Git/Python checks' for p in first['parts']), 1)
         tools = [p for m in messages for p in m['parts'] if p.get('type') == 'tool']
         self.assertTrue(any(p.get('state', {}).get('status') == 'completed' and '42' in p.get('state', {}).get('output', '') for p in tools))
+        self.assertEqual(json.loads((directory / 'settings.json').read_text()), settings)
+        self.assertEqual(live.read(directory)['settings_sha256'], live.settings_digest(settings))
         api.abort(api_session)
         restarted.terminate()
         restarted.join(8)
@@ -776,6 +779,18 @@ class LiveBoundaryTests(unittest.TestCase):
         self.directory.mkdir(mode=0o700)
         live.atomic(self.directory / 'metadata.json', {'session_id': 'native-fixture-session',
             'model': 'openai/gpt-6-luna', 'reasoning': 'high', 'worktree': str(self.project)})
+
+    def test_owner_records_config_preparation_failure_before_native_launch(self):
+        live.atomic(self.directory / 'settings.json', {})
+        live.update(self.directory, server_lifecycle='starting')
+        with mock.patch.object(live.batch, 'ROOT', self.root), mock.patch.object(live.os, 'umask'), \
+                mock.patch.object(live.subprocess, 'Popen') as launch:
+            live.run_server(self.directory)
+        launch.assert_not_called()
+        metadata = live.read(self.directory)
+        self.assertEqual(metadata['server_lifecycle'], 'stopped')
+        self.assertEqual(metadata['server_error'], 'ValueError')
+        self.assertEqual(metadata['session_id'], 'native-fixture-session')
 
     def test_send_loses_idle_reaper_race_without_staging_or_dispatch(self):
         def reaper_wins(directory):
