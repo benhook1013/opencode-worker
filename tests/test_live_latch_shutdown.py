@@ -113,15 +113,19 @@ class LiveLatchShutdownTests(unittest.TestCase):
         stopped.assert_not_called()
         self.assertEqual(live.read(self.directory)['server_lifecycle'], 'running')
 
-    def test_shutdown_signals_after_idle_confirmation_despite_snapshot_failure(self):
+    def test_shutdown_uses_retained_terminal_and_fresh_idle_after_snapshot_failure(self):
+        result = {'request_id': 'm', 'status': 'interrupted', 'native_status': 'idle'}
+        live.remember(self.directory, result)
         api = mock.Mock()
         api.abort.return_value = False
-        api.request.return_value = {'s': {'type': 'idle'}}
+        idle = {'s': {'type': 'idle'}}
+        api.request.side_effect = [idle, idle]
         api.cancellation_snapshot.side_effect = OSError('lost terminal observation')
 
         def signal(meta, kind, signum):
             self.assertEqual(api.mock_calls, [mock.call.abort('s'), mock.call.request('GET', '/session/status'),
-                                              mock.call.cancellation_snapshot('s', 'm')])
+                                              mock.call.cancellation_snapshot('s', 'm'),
+                                              mock.call.request('GET', '/session/status')])
             live.update(self.directory, server_lifecycle='stopped')
             return True
 
@@ -132,12 +136,34 @@ class LiveLatchShutdownTests(unittest.TestCase):
             self.assertEqual(live.main(['shutdown', self.directory.name]), 0)
         stopped.assert_called_once()
         self.assertEqual(json.loads(output.getvalue())['status'], 'stopped')
-        self.assertIn('after native cleanup was confirmed: lost terminal observation', errors.getvalue())
+        self.assertIn('after the first native idle check: lost terminal observation', errors.getvalue())
+
+    def test_shutdown_snapshot_failure_requires_fresh_idle_and_exact_terminal_proof(self):
+        terminal = {'request_id': 'm', 'status': 'interrupted', 'native_status': 'idle'}
+        grace = {**terminal, 'status': 'incomplete', 'incomplete_reason': 'dispatched_without_execution'}
+        for recheck, retained, pending in (
+                ('busy', terminal, None), ('idle', None, None), ('idle', grace, None),
+                ('idle', {**terminal, 'request_id': 'other'}, None), ('idle', terminal, self.turn.name)):
+            with self.subTest(recheck=recheck, retained=retained, pending=pending):
+                live.update(self.directory, current_result=retained, pending_dispatch=pending)
+                api = mock.Mock()
+                api.abort.return_value = False
+                api.request.side_effect = [{'s': {'type': 'idle'}}, {'s': {'type': recheck}}]
+                api.cancellation_snapshot.side_effect = OSError('lost terminal observation')
+                with (mock.patch.object(live, 'client', return_value=api),
+                      mock.patch.object(live, 'signal_owned') as stopped,
+                      contextlib.redirect_stderr(io.StringIO()),
+                      self.assertRaisesRegex(ValueError, 'fresh idle and exact terminal evidence are required')):
+                    live.main(['shutdown', self.directory.name])
+                self.assertEqual(api.request.call_args_list, [mock.call('GET', '/session/status')] * 2)
+                stopped.assert_not_called()
+                self.assertEqual(live.read(self.directory)['server_lifecycle'], 'running')
 
     def test_shutdown_does_not_signal_when_post_idle_snapshot_shows_activity(self):
         for activity in ({'status': 'running', 'native_status': 'busy'},
                          {'status': 'running', 'native_status': 'retry'},
-                         {'status': 'needs_input', 'native_status': 'idle', 'questions': [{'id': 'question'}]}):
+                         {'status': 'needs_input', 'native_status': 'idle', 'questions': [{'id': 'question'}]},
+                         {'status': 'queued', 'native_status': 'idle'}):
             with self.subTest(activity=activity):
                 api = mock.Mock()
                 api.abort.return_value = False
@@ -145,7 +171,7 @@ class LiveLatchShutdownTests(unittest.TestCase):
                 api.cancellation_snapshot.return_value = {'request_id': 'm', **activity}
                 with (mock.patch.object(live, 'client', return_value=api),
                       mock.patch.object(live, 'signal_owned') as stopped,
-                      self.assertRaisesRegex(ValueError, 'cleanup not confirmed.*active work')):
+                      self.assertRaisesRegex(ValueError, 'cleanup not confirmed')):
                     live.main(['shutdown', self.directory.name])
                 self.assertEqual(api.mock_calls, [mock.call.abort('s'), mock.call.request('GET', '/session/status'),
                                                   mock.call.cancellation_snapshot('s', 'm')])
