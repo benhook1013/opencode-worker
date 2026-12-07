@@ -54,7 +54,7 @@ class BoundedCancellationHistoryTests(TestCase):
               patch.object(api, 'questions', side_effect=questions),
               patch.object(api, 'open', side_effect=open_history)):
             result = api.snapshot('session', 'request', bounded_cancellation=True)
-        expected = ['questions', initial_status, *(['history'] * 5), 'questions', final_status]
+        expected = ['questions', initial_status, *(['history'] * 5), final_status, 'questions']
         self.assertEqual(trace, expected)
         return result
 

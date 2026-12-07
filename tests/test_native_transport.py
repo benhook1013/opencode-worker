@@ -781,14 +781,15 @@ class CancellationStatusTests(unittest.TestCase):
                 responses = [missing, {'id': 'session'}, [], {}, {} if second_present else missing]
                 if not second_present:
                     responses.append({'id': 'session'})
-                responses += [second_questions, {'session': {'type': second_status}}]
+                responses += [{'session': {'type': second_status}}, second_questions]
                 with mock.patch.object(api, 'request', side_effect=responses) as request:
                     result = api._cancellation_unsent_snapshot('session', 'reserved')
                 point_reads = [mock.call('GET', '/session/session/message/reserved')]
-                tails = [mock.call('GET', '/question'), mock.call('GET', '/session/status')]
+                initial_tail = [mock.call('GET', '/question'), mock.call('GET', '/session/status')]
+                final_tail = list(reversed(initial_tail))
                 session_read = [mock.call('GET', '/session/session')]
-                self.assertEqual(request.call_args_list, point_reads + session_read + tails +
-                                 point_reads + ([] if second_present else session_read) + tails)
+                self.assertEqual(request.call_args_list, point_reads + session_read + initial_tail +
+                                 point_reads + ([] if second_present else session_read) + final_tail)
                 self.assertEqual((result['session_id'], result['request_id']), ('session', 'reserved'))
                 self.assertEqual((result['status'], result['current_user_request_observed'],
                                   result['execution_observed']), expected)

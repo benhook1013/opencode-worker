@@ -254,10 +254,14 @@ class NativeClient:
         started_at_ns = time.monotonic_ns()
         # Recheck exact absence behind the first idle sample, like the legacy
         # history-backed observation, but with a fixed number of point reads.
-        for _ in range(2):
+        for final in (False, True):
             absent = self._message_absent(session_id, message_id)
-            questions = self.questions(session_id)
+            if not final:
+                questions = self.questions(session_id)
             status = self.request('GET', '/session/status').get(session_id, {'type': 'idle'})['type']
+            if final:
+                # The last idle sample cannot attest to outstanding questions.
+                questions = self.questions(session_id)
             if not absent or questions or status != 'idle':
                 break
         return {'session_id': session_id, 'request_id': message_id,
@@ -379,18 +383,28 @@ class NativeClient:
             seen.add(cursor)
             path = f'/session/{session_id}/message?limit=100&before=' + urllib.parse.quote(cursor, safe='')
 
-    def _snapshot_state(self, session_id, message_id):
+    def _snapshot_state(self, session_id, message_id, *, final_bounded=False):
         key = (session_id, message_id)
-        try:
+
+        def observe_questions():
             questions = self.questions(session_id)
             if questions:
                 self._invalidate_request_idle_evidence(key)
+            return questions
+
+        try:
+            if not final_bounded:
+                questions = observe_questions()
             native = self.request('GET', '/session/status').get(session_id, {'type': 'idle'})['type']
+            if native != 'idle':
+                self._invalidate_request_idle_evidence(key)
+            if final_bounded:
+                # A bounded post-history idle sample is usable only with a
+                # question observation taken after that sample.
+                questions = observe_questions()
         except (OSError, ValueError):
             self._invalidate_request_idle_evidence(key)
             raise
-        if native != 'idle':
-            self._invalidate_request_idle_evidence(key)
         return questions, native
 
     def _snapshot_inputs(self, session_id, message_id, bounded_cancellation):
@@ -402,15 +416,20 @@ class NativeClient:
                 # Read the request suffix after idle and verify state and
                 # questions again before using it.
                 messages = self.messages_since(session_id, message_id)
-                questions, native = self._snapshot_state(session_id, message_id)
+                questions, native = self._snapshot_state(session_id, message_id, final_bounded=True)
                 return messages, questions, native
+        def post_history_state():
+            if bounded_cancellation:
+                return self._snapshot_state(session_id, message_id, final_bounded=True)
+            return self._snapshot_state(session_id, message_id)
+
         messages = self.messages_since(session_id, message_id)
-        questions, native = self._snapshot_state(session_id, message_id)
+        questions, native = post_history_state()
         if native == 'idle':
             # Idle observed after the first read can belong to a newly finished
             # compaction/continuation. Reconcile once behind that observation.
             messages = self.messages_since(session_id, message_id)
-            questions, native = self._snapshot_state(session_id, message_id)
+            questions, native = post_history_state()
         return messages, questions, native
 
     def snapshot(self, session_id, message_id, *, bounded_cancellation=False):

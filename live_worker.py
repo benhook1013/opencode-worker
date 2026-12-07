@@ -229,6 +229,41 @@ def overlapping_observations(first, second):
             and max(first_start, second_start) <= min(first_end, second_end))
 
 
+def strictly_later_idle_observation(active, idle, session):
+    # Clock values establish authority only within one real boot or the
+    # current trusted local observer. In particular two missing IDs do not.
+    active_boot, idle_boot = active.get('observed_boot_id'), idle.get('observed_boot_id')
+    if active_boot or idle_boot:
+        if not isinstance(active_boot, str) or not active_boot or active_boot != idle_boot:
+            return False
+    else:
+        issuer = local_observer_id()
+        if (not issuer or active.get('observed_local_issuer') != issuer
+                or idle.get('observed_local_issuer') != issuer
+                or active.get('session_id') != session or idle.get('session_id') != session):
+            return False
+    active_end = active.get('observed_at_ns')
+    active_start = active.get('observation_started_at_ns')
+    if active_boot and active_start is None:
+        # Older receipts in the same real boot recorded completion only.
+        active_start = active_end
+    stamps = (active_start, active_end, idle.get('observation_started_at_ns'), idle.get('observed_at_ns'))
+    if not all(type(stamp) is int and stamp >= 0 for stamp in stamps):
+        return False
+    active_start, active_end, idle_start, idle_end = stamps
+    return active_start <= active_end < idle_start <= idle_end
+
+
+def active_result_blocks_idle(prior, idle, meta):
+    session = meta.get('session_id')
+    if (not session or prior.get('request_id') != idle.get('request_id')
+            or prior.get('session_id', session) != session
+            or not shutdown_work_active(prior) or shutdown_work_active(idle)
+            or idle.get('native_status', 'idle') != 'idle'):
+        return False
+    return not strictly_later_idle_observation(prior, idle, session)
+
+
 def result_outcome(result):
     return {key: value for key, value in result.items() if key not in OBSERVATION_FIELDS and key != 'session_id'}
 
@@ -1067,7 +1102,8 @@ def persist_result(directory, meta, result, *, report_projection_failure=False):
         write_status_projection(turn, decorated, report_failure=report_projection_failure)
 
 
-def remember(directory, result, *, report_projection_failure=False, timeout_retry=None, shutdown_final=False):
+def remember(directory, result, *, report_projection_failure=False, timeout_retry=None, shutdown_final=False,
+             control_final=False):
     meta = read(directory)
     with locked(directory / 'metadata.lock'):
         meta = read(directory)
@@ -1075,13 +1111,12 @@ def remember(directory, result, *, report_projection_failure=False, timeout_retr
                 or result.get('session_id', meta.get('session_id')) != meta.get('session_id')):
             return bool(timeout_retry)
         prior = meta.get('current_result') or {}
-        if (shutdown_final and prior.get('request_id') == result['request_id']
-                and prior.get('session_id', meta.get('session_id')) == meta.get('session_id')
-                and shutdown_work_active(prior)
-                and (older_observation(prior, result) or overlapping_observations(prior, result))):
-            # Retain activity before replacing the exact result that the
-            # signal guard will compare with the final native observation.
-            raise ValueError('Native activity was retained during or after the final shutdown observation')
+        if (shutdown_final or control_final) and active_result_blocks_idle(prior, result, meta):
+            if shutdown_final:
+                raise ValueError('Native activity was retained during or after the final shutdown observation, '
+                                 'or could not be ordered safely')
+            raise ValueError('Native activity was retained; controls were not changed. '
+                             'A fresh, provably later idle observation is required.')
         if preserves_retained_interruption(prior, result, meta):
             return False
         if timeout_retry:
@@ -1298,7 +1333,10 @@ def run_server(directory):
                     except (OSError, ValueError):
                         if process.poll() is not None or stopping.is_set():
                             break
-                        update(directory, observer_state='degraded')
+                        try:
+                            update(directory, observer_state='degraded')
+                        except (OSError, ValueError):
+                            pass  # Diagnostics must not discard an in-memory ACK or stop native work.
                         # Reconcile retained native state after transport loss; never replay a prompt.
                         try:
                             enforce_timeout(directory, api, session, stopping=stopping, timeout_retry=timeout_retry)
@@ -1822,14 +1860,14 @@ def wait_result(directory, result, request_id, *, receipt_deadline=None):
     with wait_result_control(directory, receipt_deadline) as acquired:
         if not acquired:
             # An atomic snapshot can prove supersession or a newer exact
-            # question, but only a locked read can qualify a new timeout cause.
+            # returnable outcome, but only a locked read can qualify a new timeout cause.
             latest = read(directory)
             if latest.get('current_request_id') != request_id:
                 return {**superseded_wait_result(request_id, latest), 'run_id': directory.name,
                         'pricing_warning': latest.get('pricing_warning')}
-            question = newer_wait_question(result, latest)
-            if question is not None:
-                return {**question, 'run_id': directory.name, 'pricing_warning': latest.get('pricing_warning')}
+            outcome = newer_wait_outcome(result, latest)
+            if outcome is not None:
+                return {**outcome, 'run_id': directory.name, 'pricing_warning': latest.get('pricing_warning')}
             unresolved = {} if result.get('reason') == 'timeout' else {'timeout_attribution_unresolved': True}
             return {**result, **unresolved, 'run_id': directory.name,
                     'pricing_warning': result.get('pricing_warning')}
@@ -1914,9 +1952,9 @@ def await_timeout_receipt(directory, result, saved, *, deadline=None):
                 latest = read(directory)
                 if any(latest.get(key) != saved.get(key) for key in cursor):
                     return superseded_wait_result(result['request_id'], latest), latest
-                question = newer_wait_question(result, latest)
-                if question is not None:
-                    return question, latest
+                outcome = newer_wait_outcome(result, latest)
+                if outcome is not None:
+                    return outcome, latest
                 # Leave timeout attribution to a later locked read.
                 return {**result, 'timeout_attribution_unresolved': True}, saved
     if any(latest.get(key) != saved.get(key) for key in cursor):
@@ -1936,12 +1974,15 @@ def retained_activity_supersedes_interruption(retained, observed, meta):
             and timeout_active_conflicts_with_interruption(retained, observed, meta))
 
 
-def newer_wait_question(result, meta):
+def newer_wait_outcome(result, meta):
     retained = meta.get('current_result') or {}
     session = meta.get('session_id')
+    question = retained.get('status') == 'needs_input' and retained.get('questions')
+    completion = (retained.get('status') == 'complete' and retained.get('native_status') == 'idle'
+                  and settled_deadline_result(retained))
     if (not meta.get('pending_dispatch') and session
             and retained.get('session_id') == result.get('session_id') == session
-            and retained.get('status') == 'needs_input' and retained.get('questions')
+            and (question or completion)
             and newer_retained_observation(retained, result, meta)):
         return retained
 
@@ -2133,11 +2174,22 @@ def configure_idle(directory, args):
                         or state.get('session_id', meta['session_id']) != meta['session_id']))):
                 raise ValueError('Control overrides require an idle worker; send without overrides to follow up live')
             if meta.get('current_request_id'):
-                remember(directory, state)
+                if active_result_blocks_idle(meta.get('current_result') or {}, state, meta):
+                    raise ValueError('Native activity was retained; controls were not changed. '
+                                     'A fresh, provably later idle observation is required.')
+                remember(directory, state, control_final=True)
             with locked(directory / 'metadata.lock'):
+                latest = read(directory)
+                identity = ('session_id', 'current_request_id', 'latest_turn', 'server_lifecycle',
+                            'owner_pid', 'owner_start_ticks', 'owner_pgid',
+                            'native_server_pid', 'native_server_start_ticks', 'native_server_pgid')
+                if (any(latest.get(key) != meta.get(key) for key in identity)
+                        or latest.get('pending_dispatch') or latest.get('pending_submission')):
+                    raise ValueError('Native backend or request changed; controls were not changed')
                 require_control_result(directory, meta, observed=state)
                 # Stop only this idle managed backend; the native DB/session remains.
-                signal_owned(meta, 'owner', signal.SIGTERM)
+                if not signal_owned(meta, 'owner', signal.SIGTERM):
+                    raise ValueError('Idle backend signal not confirmed; controls were not changed')
             deadline = time.monotonic() + 10
             while read(directory).get('server_lifecycle') != 'stopped' and time.monotonic() < deadline:
                 time.sleep(0.05)
@@ -2417,6 +2469,8 @@ def finish_shutdown(directory, api, meta):
                     or (not observed.get('execution_observed') and read(directory).get('pending_dispatch'))):
                 raise ValueError('Native cancellation cleanup not confirmed; exact terminal evidence is required')
             try:
+                if active_result_blocks_idle(meta.get('current_result') or {}, observed, meta):
+                    raise ValueError('Previously retained native activity could not be ordered safely')
                 remember(directory, observed, report_projection_failure=True, shutdown_final=True)
             except (OSError, ValueError) as error:
                 raise shutdown_receipt_error(observed['status'], error) from error

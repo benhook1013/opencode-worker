@@ -5,7 +5,7 @@ from pathlib import Path
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 import live_worker as live
 import native_transport as native
@@ -30,6 +30,35 @@ class NativeQuestionIdleObservationTests(unittest.TestCase):
         pending = {'sessionID': 's', 'id': 'q'}
         with patch.object(api, 'request', return_value=[pending]):
             self.assertEqual(api.questions('s'), [pending])
+
+    def test_bounded_idle_snapshot_keeps_authoritative_history_and_checks_questions_last(self):
+        api = self.client()
+        pending = {'sessionID': 's', 'id': 'q'}
+        history = [
+            {'info': {'id': 'm', 'role': 'user', 'time': {'created': 1}}, 'parts': []},
+            {'info': {'id': 'a', 'role': 'assistant', 'parentID': 'm', 'time': {'created': 2},
+                      'error': {'name': 'MessageAbortedError', 'data': {'message': 'fixture'}}},
+             'parts': []},
+        ]
+        for questions in ([], [pending]):
+            with self.subTest(questions=questions):
+                with patch.object(api, 'request', side_effect=[[], {}, {}, questions]) as request, \
+                        patch.object(api, 'messages_since', return_value=history) as messages:
+                    result = api.snapshot('s', 'm', bounded_cancellation=True)
+                self.assertEqual(request.call_args_list, [
+                    call('GET', '/question'), call('GET', '/session/status'),
+                    call('GET', '/session/status'), call('GET', '/question'),
+                ])
+                messages.assert_called_once_with('s', 'm')
+                self.assertEqual(result['native_status'], 'idle')
+                self.assertEqual(result['questions'], questions)
+                self.assertTrue(result['execution_observed'])
+                self.assertTrue(result['current_user_request_observed'])
+                self.assertEqual(result['status'], 'needs_input' if questions else 'interrupted')
+                if questions:
+                    self.assertNotIn('error', result)
+                else:
+                    self.assertEqual(result['error']['name'], 'MessageAbortedError')
 
     def test_status_and_wait_preserve_exact_retained_interruption(self):
         api = self.client()
