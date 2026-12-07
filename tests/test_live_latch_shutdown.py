@@ -410,6 +410,49 @@ class LiveLatchShutdownTests(unittest.TestCase):
                 stopped.assert_not_called()
                 self.assertEqual(live.read(self.directory)['server_lifecycle'], 'running')
 
+    def test_shutdown_preserves_exact_activity_overlapping_final_observation(self):
+        final = {'session_id': 's', 'request_id': 'm', 'status': 'complete', 'native_status': 'idle',
+                 'text': 'terminal', 'execution_observed': True,
+                 'observed_boot_id': 'boot', 'observation_started_at_ns': 25, 'observed_at_ns': 40}
+        for status, phase, started, ended, reject in (
+                ('running', 'busy', 10, 30, True),
+                ('needs_input', 'idle', 10, 25, True),
+                ('running', 'retry', 41, 50, True),
+                ('running', 'busy', 10, 20, False)):
+            with self.subTest(status=status, phase=phase, started=started, ended=ended):
+                active = {'session_id': 's', 'request_id': 'm', 'status': status, 'native_status': phase,
+                          'text': 'in progress', 'execution_observed': True,
+                          'observed_boot_id': 'boot', 'observation_started_at_ns': started, 'observed_at_ns': ended}
+                if status == 'needs_input':
+                    active['questions'] = [{'id': 'fixture-question'}]
+                live.update(self.directory, current_result=None, server_lifecycle='running', stop_requested=False)
+                api = mock.Mock()
+                api.abort.return_value = False
+                api.cancellation_status.return_value = 'idle'
+
+                def snapshot(*_):
+                    live.remember(self.directory, active)
+                    return final
+
+                def signal(*_):
+                    self.publish_stopped_while_signalling()
+                    return True
+
+                api.cancellation_snapshot.side_effect = snapshot
+                with (mock.patch.object(live, 'client', return_value=api),
+                      mock.patch.object(live, 'signal_owned', side_effect=signal) as stopped,
+                      contextlib.redirect_stdout(io.StringIO())):
+                    if reject:
+                        with self.assertRaisesRegex(ValueError, 'activity was retained during or after'):
+                            live.main(['shutdown', self.directory.name])
+                        stopped.assert_not_called()
+                    else:
+                        self.assertEqual(live.main(['shutdown', self.directory.name]), 0)
+                        stopped.assert_called_once()
+                meta = live.read(self.directory)
+                self.assertEqual(meta['server_lifecycle'], 'running' if reject else 'stopped')
+                self.assertEqual(meta['current_result'], active if reject else final)
+
     def test_shutdown_old_exit_does_not_clear_a_replacement_backend(self):
         old = {'owner_pid': 12, 'owner_start_ticks': '100', 'owner_pgid': 12,
                'native_server_pid': 13, 'native_server_start_ticks': '101', 'native_server_pgid': 13}

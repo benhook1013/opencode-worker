@@ -84,7 +84,7 @@ class InitialDispatchRecoveryTest(unittest.TestCase):
 
         self.api.dispatch.side_effect = check_before_dispatch
         self.assertEqual(self.send()['request_id'], 'new')
-        self.api.stage.assert_called_once()
+        self.api.stage.assert_called_once_with('s', self.task, 'openai/example', 'high')
         self.api.snapshot.assert_not_called()
         self.api.message_absent.assert_not_called()
         self.api.cancellation_unsent_snapshot.assert_called_once_with('s', 'new')
@@ -111,5 +111,6 @@ class InitialDispatchRecoveryTest(unittest.TestCase):
         with (mock.patch.object(live, 'status'),
               self.assertRaisesRegex(ValueError, 'Uncertain native dispatch')):
             self.send()
+        self.api.stage.assert_called_once_with('s', self.task, 'openai/example', 'high')
         self.api.dispatch.assert_not_called()
         self.api.cancellation_unsent_snapshot.assert_not_called()

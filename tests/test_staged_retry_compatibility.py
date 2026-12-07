@@ -76,7 +76,7 @@ class StagedRetryCompatibilityTests(unittest.TestCase):
             self.assertEqual(live.send(directory, task, 'key')['request_id'], 'next')
             api.message_absent.assert_called_with('s', 'next')
             api.cancellation_snapshot.assert_called_with('s', 'prior')
-            api.stage.assert_called_once()
+            api.stage.assert_called_once_with('s', task, 'openai/example', 'high')
             api.dispatch.assert_called_once_with('s', 'next', payload)
             self.assertEqual(json.loads((new_turn / 'receipt.json').read_bytes())['dispatch_status'], 'confirmed')
             self.assertEqual(json.loads((turn / 'status.json').read_bytes()), retained)

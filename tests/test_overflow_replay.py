@@ -1,6 +1,6 @@
 """Pinned native overflow replay copies part metadata, unlike manual follow-ups."""
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 import native_transport as transport
 
@@ -70,9 +70,22 @@ class OverflowReplayTests(unittest.TestCase):
 
         self.assertEqual([m['info']['id'] for m in transport.request_assistants(messages[::-1], 'a')], ['e'])
         client = transport.NativeClient('http://127.0.0.1:1', 'fixture', '/fixture')
-        with patch.object(client, 'messages_since', side_effect=lambda *_args: messages[::-1]), \
-                patch.object(client, 'request', side_effect=lambda _method, path: [] if path == '/question' else {}):
+        expected_history = [call('session', 'ab')] * 2
+        expected_requests = [call('GET', '/question'), call('GET', '/session/status')] * 2
+
+        def assert_native_reads(history, request):
+            self.assertEqual(history.call_args_list, expected_history)
+            self.assertEqual(request.call_args_list, expected_requests)
+            history.reset_mock()
+            request.reset_mock()
+
+        def native_request(method, path):
+            return {('GET', '/question'): [], ('GET', '/session/status'): {}}[(method, path)]
+
+        with patch.object(client, 'messages_since', side_effect=lambda _session, _boundary: messages[::-1]) as history, \
+                patch.object(client, 'request', side_effect=native_request) as request:
             result = client.snapshot('session', 'ab')
+            assert_native_reads(history, request)
             self.assertTrue(result['current_user_request_observed'])
             self.assertFalse(result['execution_observed'])
             self.assertEqual(result['status'], 'queued')
@@ -83,6 +96,7 @@ class OverflowReplayTests(unittest.TestCase):
                 message['parts'][0]['text'] = text
                 messages.append(message)
             result = client.snapshot('session', 'ab')
+            assert_native_reads(history, request)
             self.assertEqual((result['status'], result['text']), ('complete', 'Newest answer'))
 
     def test_idle_snapshot_returns_recovered_answer_and_clock_epoch(self):

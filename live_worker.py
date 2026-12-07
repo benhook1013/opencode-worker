@@ -8,7 +8,6 @@ import re
 import os
 import queue
 from pathlib import Path
-import resource
 import secrets
 import signal
 import subprocess
@@ -310,7 +309,13 @@ def commit_retained_timeout(directory, meta, *, discard_pending=False, report_pr
     # Caller holds metadata.lock. The retained text has already been written.
     retained = meta.get('current_result') or {}
     conflict = timeout_active_conflicts_with_interruption(active_observation, retained, meta)
-    if conflict and not meta.get('pending_dispatch'):
+    first_active = (not retained and not discard_pending and has_pending_timeout_receipt(meta)
+                    and active_observation and meta.get('session_id')
+                    and active_observation.get('session_id') == meta['session_id']
+                    and active_observation.get('request_id') == meta.get('current_request_id')
+                    and active_observation.get('status') in {'running', 'interrupted'}
+                    and active_observation.get('native_status') in {'busy', 'retry'})
+    if (conflict or first_active) and not meta.get('pending_dispatch'):
         # Persist active evidence atomically with the ACK, before projections.
         persist_result(directory, meta, active_observation, report_projection_failure=True)
         return
@@ -553,6 +558,13 @@ def cancel_request(directory, api, session, meta, timeout_seconds=None, *,
             elif definitive_result(observed):
                 remember(directory, observed)
             return
+    if not manual and busy_observation:
+        # Lack of a stronger post-abort result does not erase the exact
+        # pre-abort activity. Overlapping idle evidence cannot settle an ACK.
+        if interrupted is not None and timeout_active_conflicts_with_interruption(busy_observation, interrupted, meta):
+            interrupted = None
+        if interrupted is None and active_interruption is None:
+            active_interruption = busy_observation
     busy_execution = bool(busy_observation and busy_observation.get('execution_observed'))
     if timeout_retry is not None and not manual and (
             interrupted is None or not meta.get('pending_dispatch') or busy_execution
@@ -651,10 +663,16 @@ def retry_timeout_ack(directory, evidence):
 
 def invalidate_saved_timeout_interruption(evidence, active, meta):
     saved = evidence.get('result')
-    if saved and timeout_active_conflicts_with_interruption(active, saved, meta):
+    if saved is not None:
+        if not timeout_active_conflicts_with_interruption(active, saved, meta):
+            return
         # The ACK is still usable; this previously observed idle result is not.
         evidence['busy_execution'] = bool(evidence.get('busy_execution') or saved.get('execution_observed'))
         evidence['result'] = None
+    # The next durable retry can see an overlapping idle observation even if
+    # the first confirmation failed and there was no result to invalidate.
+    prior_active = evidence.get('active_interruption')
+    if not prior_active or newer_retained_observation(active, prior_active, meta):
         evidence['active_interruption'] = active
 
 
@@ -990,7 +1008,7 @@ def persist_result(directory, meta, result, *, report_projection_failure=False):
         write_status_projection(turn, decorated, report_failure=report_projection_failure)
 
 
-def remember(directory, result, *, report_projection_failure=False, timeout_retry=None):
+def remember(directory, result, *, report_projection_failure=False, timeout_retry=None, shutdown_final=False):
     meta = read(directory)
     with locked(directory / 'metadata.lock'):
         meta = read(directory)
@@ -998,6 +1016,13 @@ def remember(directory, result, *, report_projection_failure=False, timeout_retr
                 or result.get('session_id', meta.get('session_id')) != meta.get('session_id')):
             return bool(timeout_retry)
         prior = meta.get('current_result') or {}
+        if (shutdown_final and prior.get('request_id') == result['request_id']
+                and prior.get('session_id', meta.get('session_id')) == meta.get('session_id')
+                and shutdown_work_active(prior)
+                and (older_observation(prior, result) or overlapping_observations(prior, result))):
+            # Retain activity before replacing the exact result that the
+            # signal guard will compare with the final native observation.
+            raise ValueError('Native activity was retained during or after the final shutdown observation')
         if preserves_retained_interruption(prior, result, meta):
             return False
         if timeout_retry:
@@ -1012,9 +1037,7 @@ def remember(directory, result, *, report_projection_failure=False, timeout_retr
                     return True
                 if prior.get('status') == 'interrupted' and settled_deadline_result(prior) and older_observation(prior, result):
                     result = prior
-        pending = meta.get('pending_timeout_cancellation') or {}
-        if ((pending.get('request_id') == result['request_id'] or timeout_retry)
-                and timeout_active_conflicts_with_interruption(prior, result, meta)):
+        if timeout_active_conflicts_with_interruption(prior, result, meta):
             return False
         if timeout_retry and timeout_active_conflicts_with_interruption(timeout_retry.get('active_interruption'), result, meta):
             return False
@@ -1163,6 +1186,7 @@ def run_server(directory):
                 offset = log.tell()
                 process = subprocess.Popen([str(batch.BINARY), 'serve', '--hostname', '127.0.0.1', '--port', '0'],
                     cwd=meta['worktree'], env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+                # Popen exposes no per-child lifetime usage; owner-wide usage includes observers.
                 update(directory, owner_pid=os.getpid(), owner_start_ticks=process_identity(os.getpid()), owner_pgid=os.getpgid(os.getpid()),
                     native_server_pid=process.pid, native_server_start_ticks=process_identity(process.pid), native_server_pgid=os.getpgid(process.pid),
                     native_server_lifetime_peak_rss_kib=None, server_lifecycle='starting')
@@ -1234,7 +1258,6 @@ def run_server(directory):
                 except subprocess.TimeoutExpired:
                     process.kill()
                     process.wait()
-                update(directory, native_server_lifetime_peak_rss_kib=resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss)
             update(directory, server_lifecycle='stopped', owner_pid=None, native_server_pid=None)
 
 
@@ -2220,7 +2243,7 @@ def finish_shutdown(directory, api, meta):
                     or (not observed.get('execution_observed') and read(directory).get('pending_dispatch'))):
                 raise ValueError('Native cancellation cleanup not confirmed; exact terminal evidence is required')
             try:
-                remember(directory, observed, report_projection_failure=True)
+                remember(directory, observed, report_projection_failure=True, shutdown_final=True)
             except (OSError, ValueError) as error:
                 raise shutdown_receipt_error(observed['status'], error) from error
         signalled = signal_after_shutdown_result(directory, meta, observed)

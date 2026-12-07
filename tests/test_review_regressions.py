@@ -902,10 +902,11 @@ class ReviewRegressions(unittest.TestCase):
                 self.assertIsNone(live.read(self.directory).get('request_cancellation'))
 
     def test_timeout_attribution_retries_qualified_interruption_without_another_abort(self):
-        active = {'request_id': 'm', 'status': 'running', 'native_status': 'busy'}
+        active = {'request_id': 'm', 'status': 'running', 'native_status': 'busy',
+                  'observation_started_at_ns': 1, 'observed_at_ns': 2, 'observed_boot_id': 'boot'}
         queued = {'request_id': 'm', 'status': 'queued', 'native_status': 'idle'}
         interrupted = {'request_id': 'm', 'status': 'interrupted', 'native_status': 'idle',
-                       'text': 'partial output', 'observed_at_ns': 10, 'observed_boot_id': 'boot'}
+                       'text': 'partial output', 'observation_started_at_ns': 3, 'observed_at_ns': 10, 'observed_boot_id': 'boot'}
         timeout = {'request_id': 'm', 'timeout_seconds': 2}
         atomic = live.atomic
         for source in ('abort_confirmation', 'concurrent_observer'):
@@ -920,7 +921,7 @@ class ReviewRegressions(unittest.TestCase):
 
                 def abort(session):
                     if source == 'concurrent_observer':
-                        live.remember(self.directory, interrupted)
+                        self.assertTrue(live.remember(self.directory, interrupted))
                     return True
 
                 def fail_attribution(path, value):

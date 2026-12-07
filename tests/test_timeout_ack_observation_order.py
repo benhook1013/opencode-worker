@@ -194,3 +194,94 @@ class TimeoutAckObservationOrder(unittest.TestCase):
             latest = live.read(self.directory)
             self.assertIsNone(latest['pending_timeout_cancellation'])
             self.assertEqual(latest['request_cancellation'], self.timeout)
+
+    def test_timeout_retains_pre_abort_activity_when_confirmation_is_unavailable(self):
+        active = self.observation('running', 'busy', 30, 45)
+        overlap = self.observation('interrupted', 'idle', 10, 50)
+        disjoint = self.observation('interrupted', 'idle', 51, 60)
+        for retained in (overlap, disjoint):
+            with self.subTest(retained=retained):
+                live.update(self.directory, current_result=None, request_cancellation=None,
+                            pending_timeout_cancellation=None)
+                api = mock.Mock()
+                api.cancellation_snapshot.side_effect = [active, OSError('Confirmation unavailable')]
+
+                def abort(session):
+                    self.assertEqual(session, 's')
+                    self.assertTrue(live.remember(self.directory, retained))
+                    return True
+
+                api.abort.side_effect = abort
+                live.enforce_timeout(self.directory, api, 's')
+                api.abort.assert_called_once_with('s')
+                if retained is overlap:
+                    self.assert_active_pending(active)
+                    self.assertFalse(live.remember(self.directory, overlap))
+                    self.assertTrue(live.remember(self.directory, disjoint))
+                latest = live.read(self.directory)
+                self.assertIsNone(latest['pending_timeout_cancellation'])
+                self.assertEqual(latest['request_cancellation'], self.timeout)
+
+    def test_ack_preserves_first_active_receipt_against_late_overlap(self):
+        active = self.observation('running', 'busy', 30, 45)
+        overlap = self.observation('interrupted', 'idle', 10, 50)
+        settled = self.observation('interrupted', 'idle', 51, 60)
+        api = mock.Mock()
+        api.abort.return_value = True
+        api.cancellation_snapshot.side_effect = [active, OSError('Confirmation unavailable')]
+        self.assertIsNone(live.read(self.directory).get('current_result'))
+
+        live.enforce_timeout(self.directory, api, 's')
+
+        api.abort.assert_called_once_with('s')
+        self.assertFalse(live.remember(self.directory, overlap))
+        self.assert_active_pending(active)
+        self.assertTrue(live.remember(self.directory, settled))
+        self.assertEqual(live.read(self.directory)['request_cancellation'], self.timeout)
+
+    def test_failed_ack_saves_active_fallback_without_a_saved_result(self):
+        overlap = self.observation('interrupted', 'idle', 19, 50)
+        later_active = self.observation('running', 'retry', 30, 45)
+        first_busy = self.observation('running', 'busy', 10, 18)
+        settled = self.observation('interrupted', 'idle', 51, 60)
+        api = mock.Mock()
+        api.abort.return_value = True
+        api.cancellation_snapshot.side_effect = [first_busy, OSError('Confirmation unavailable'), later_active]
+        save = live.atomic
+
+        def fail_metadata(path, data):
+            if path == self.directory / 'metadata.json' and data.get('pending_timeout_cancellation'):
+                raise OSError('ACK save failed')
+            return save(path, data)
+
+        with closing(live.TimeoutReceiptRetry(self.directory)) as retry:
+            with mock.patch.object(live, 'atomic', side_effect=fail_metadata):
+                with self.assertRaisesRegex(OSError, 'ACK save failed'):
+                    live.enforce_timeout(self.directory, api, 's', timeout_retry=retry)
+                self.assertIsNone(retry.evidence['result'])
+                with self.assertRaisesRegex(OSError, 'ACK save failed'):
+                    live.enforce_timeout(self.directory, api, 's', timeout_retry=retry)
+                self.assertEqual(retry.evidence.get('active_interruption'), later_active)
+                self.assertIsNone(retry.evidence['result'])
+            self.assertTrue(live.remember(self.directory, overlap))
+            live.enforce_timeout(self.directory, api, 's', timeout_retry=retry)
+            self.assert_active_pending(later_active)
+            self.assertIsNone(retry.evidence)
+            self.assertEqual(api.abort.call_count, 2)
+
+        self.assertTrue(live.remember(self.directory, settled))
+        self.assertEqual(live.read(self.directory)['request_cancellation'], self.timeout)
+
+    def test_ordinary_overlap_does_not_replace_retained_active_evidence(self):
+        active = self.observation('running', 'busy', 30, 45)
+        overlap = self.observation('interrupted', 'idle', 10, 50)
+        disjoint = self.observation('interrupted', 'idle', 51, 60)
+        self.assertTrue(live.remember(self.directory, active))
+        self.assertFalse(live.remember(self.directory, overlap))
+        latest = live.read(self.directory)
+        self.assertEqual(latest['current_result'], active)
+        self.assertIsNone(latest.get('pending_timeout_cancellation'))
+        self.assertTrue(live.remember(self.directory, disjoint))
+        latest = live.read(self.directory)
+        self.assertEqual(latest['current_result'], disjoint)
+        self.assertIsNone(latest.get('request_cancellation'))

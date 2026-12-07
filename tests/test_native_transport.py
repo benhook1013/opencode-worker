@@ -558,7 +558,7 @@ class NativeServerTests(unittest.TestCase):
         self.assertEqual(meta['server_lifecycle'], 'stopped')
         self.assertTrue(meta['stop_requested'])
         self.assertTrue((directory / 'observer-fault-injected').exists())
-        self.assertGreater(meta['native_server_lifetime_peak_rss_kib'], 0)
+        self.assertIsNone(meta['native_server_lifetime_peak_rss_kib'])
         self.assertEqual(live.status(directory)['status'], 'complete')  # Late attach without resident server.
         self.assertEqual(len(self.provider.requests), 2)  # One tool call + one final response, no duplicate dispatch.
         api_session = meta['session_id']

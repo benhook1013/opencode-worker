@@ -1,10 +1,13 @@
 """Question observations and the native idle grace use synthetic transport evidence."""
 import io
 import json
+from pathlib import Path
+import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+import live_worker as live
 import native_transport as native
 
 
@@ -18,7 +21,7 @@ class NativeQuestionIdleObservationTests(unittest.TestCase):
                 api = self.client()
                 with patch.object(api, '_message_absent', return_value=True), \
                         patch.object(api, 'request', return_value=body):
-                    with self.assertRaisesRegex(ValueError, 'Malformed native question'):
+                    with self.assertRaisesRegex(ConnectionError, 'Malformed native question'):
                         api._cancellation_unsent_snapshot('s', 'm')
         api = self.client()
         for body in ([], [{'sessionID': 'other', 'id': 'q'}]):
@@ -27,6 +30,34 @@ class NativeQuestionIdleObservationTests(unittest.TestCase):
         pending = {'sessionID': 's', 'id': 'q'}
         with patch.object(api, 'request', return_value=[pending]):
             self.assertEqual(api.questions('s'), [pending])
+
+    def test_status_and_wait_preserve_exact_retained_interruption(self):
+        api = self.client()
+        result = {'session_id': 's', 'request_id': 'm', 'status': 'interrupted',
+                  'native_status': 'idle', 'execution_observed': True,
+                  'text': 'retained partial output',
+                  'error': {'name': 'SyntheticError', 'data': {'message': 'retained native detail'}}}
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            live.atomic(directory / 'metadata.json', {
+                'session_id': 's', 'current_request_id': 'm', 'server_lifecycle': 'running',
+                'current_result': result})
+            with patch.object(live, 'client', return_value=api), \
+                    patch.object(api, 'messages_since', return_value=[]), \
+                    patch.object(api, 'request', return_value={}) as request, \
+                    patch.object(api, 'wait') as native_wait:
+                for read in (live.status, live.wait):
+                    with self.subTest(read=read.__name__):
+                        observed = read(directory)
+                        self.assertEqual({k: observed[k] for k in result}, result)
+                self.assertEqual(request.call_count, 2)
+                request.assert_called_with('GET', '/question')
+                native_wait.assert_not_called()
+                self.assertEqual(live.read(directory)['current_result'], result)
+                live.update(directory, current_result=None)
+                with self.assertRaisesRegex(ValueError, 'Native transport unavailable'):
+                    live.status(directory)
+                self.assertIsNone(live.read(directory)['current_result'])
 
     def observe(self, api, now, *, first_busy=False, first_question=False, bounded=False, snapshot=None, no_history=False):
         history = [{'info': {'id': 'm', 'role': 'user', 'time': {'created': 1}}, 'parts': []},

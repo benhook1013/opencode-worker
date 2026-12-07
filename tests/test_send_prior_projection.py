@@ -123,7 +123,7 @@ class SendPriorProjectionTest(unittest.TestCase):
                     self.assertEqual(json.loads(receipt_path.read_text()), receipt)
                     api.cancellation_snapshot.return_value = {**prior, 'text': ''}
                 self.assertEqual(live.send(directory, task, 'key')['request_id'], 'next')
-                api.stage.assert_called_once()
+                api.stage.assert_called_once_with('s', task, 'openai/example', 'high')
                 api.dispatch.assert_called_once_with('s', 'next', payload)
                 receipt_path, = directory.glob('turn-*/receipt.json')
                 self.assertNotIn('staged_dispatch', json.loads(receipt_path.read_text()))

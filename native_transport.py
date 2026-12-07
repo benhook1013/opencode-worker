@@ -197,7 +197,7 @@ class NativeClient:
         if (not isinstance(questions, list)
                 or any(not isinstance(q, dict) or not isinstance(q.get('sessionID'), str)
                        or not q['sessionID'] or not isinstance(q.get('id'), str) or not q['id'] for q in questions)):
-            raise ValueError('Malformed native question observation')
+            raise ConnectionError('Malformed native question observation')
         return [q for q in questions if q['sessionID'] == session_id]
 
     def reply(self, session_id, question_id, answers):
