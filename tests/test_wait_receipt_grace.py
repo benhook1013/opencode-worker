@@ -12,6 +12,36 @@ import live_worker as live
 
 
 class WaitReceiptGrace(unittest.TestCase):
+    def test_initial_lock_wait_shares_receipt_grace_deadline(self):
+        interrupted = {'session_id': 's', 'request_id': 'm', 'status': 'interrupted',
+                       'native_status': 'idle', 'text': 'partial'}
+        for release_at in (0.75, None):
+            with self.subTest(release_at=release_at), tempfile.TemporaryDirectory() as root:
+                directory = Path(root)
+                live.atomic(directory / 'metadata.json', {
+                    'session_id': 's', 'current_request_id': 'm', 'latest_turn': 'turn-one',
+                    'current_result': interrupted,
+                    'pending_timeout_cancellation': {'request_id': 'm', 'timeout_seconds': 2},
+                })
+                elapsed = 0
+                with live.ExitStack() as owner:
+                    owner.enter_context(live.locked(directory / 'control.lock'))
+
+                    def owner_step(seconds):
+                        nonlocal elapsed
+                        elapsed += seconds
+                        if release_at is not None and elapsed >= release_at:
+                            owner.close()
+
+                    with (mock.patch.object(live.time, 'monotonic', side_effect=lambda: elapsed),
+                          mock.patch.object(live.time, 'sleep', side_effect=owner_step)):
+                        result = live.wait_result(directory, interrupted, 'm')
+                self.assertEqual(elapsed, live.WAIT_TIMEOUT_RECEIPT_SECONDS)
+                self.assertEqual(result['status'], 'interrupted')
+                self.assertEqual(result['text'], 'partial')
+                self.assertTrue(result['timeout_attribution_unresolved'])
+                self.assertNotIn('reason', result)
+
     def test_newer_exact_running_during_receipt_grace_resumes_wait(self):
         interrupted = {'session_id': 's', 'request_id': 'm', 'status': 'interrupted',
                        'native_status': 'idle', 'observed_boot_id': 'boot',

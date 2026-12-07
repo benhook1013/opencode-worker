@@ -26,6 +26,7 @@ SHELL_PLUGIN = ROOT / 'command_environment.js'
 TERMINAL = {'complete', 'incomplete', 'failed', 'interrupted'}
 PROVISIONAL_IDLE_REASONS = {'idle_unfinished_assistant', 'idle_unanswered_continuation'}
 SHUTDOWN_IDLE_SECONDS = 10
+SHUTDOWN_EXIT_SECONDS = 10
 TIMEOUT_RECEIPT_LOCK = 'timeout-receipt.lock'
 WAIT_TIMEOUT_RECEIPT_SECONDS = 2
 OBSERVATION_FIELDS = {'observation_started_at_ns', 'observed_at_ns', 'observed_boot_id',
@@ -1121,7 +1122,15 @@ def remember(directory, result, *, report_projection_failure=False, timeout_retr
                                                 'timeout_seconds': timeout_retry['timeout_seconds']}
         persist_result(directory, meta, result, report_projection_failure=report_projection_failure)
     if result.get('error'):
-        latch_request_error(directory, result['error'], result['request_id'])
+        try:
+            latch_request_error(directory, result['error'], result['request_id'])
+        except (OSError, ValueError) as error:
+            if not shutdown_final:
+                raise
+            # The authoritative result was already committed. The credit guard
+            # keeps its own fail-closed behavior; the signal still requires the
+            # exact saved outcome to pass signal_after_shutdown_result.
+            report_stop_receipt_failure('update the shared credit guard after retaining the final result', error)
     return True
 
 
@@ -1310,11 +1319,28 @@ def reconcile_owner_snapshot(directory, api, session, meta, result, idle_since, 
             if latest.get('current_request_id') == message:
                 confirmed = api.snapshot(session, message) if message else None
                 confirmed_idle = (api.request('GET', '/session/status').get(session, {'type': 'idle'})['type'] == 'idle'
-                                  if confirmed is None else confirmed['status'] in TERMINAL and confirmed.get('native_status') == 'idle')
+                                  if confirmed is None else idle_for_followup(confirmed))
                 if confirmed_idle:
                     if confirmed is not None:
                         remember(directory, confirmed)
-                    update(directory, stop_requested=True)
+                    with locked(directory / 'metadata.lock'):
+                        latest = read(directory)
+                        retained = latest.get('current_result') or {}
+                        # A rejected observation can leave either active work or
+                        # stronger terminal evidence. Decide from durable state,
+                        # and keep the proof and stop request under one lock.
+                        if (latest.get('current_request_id') != message or latest.get('session_id') != session
+                                or (message and
+                                    (confirmed is None or retained.get('request_id') != message
+                                     or retained.get('session_id', session) != session
+                                     or retained.get('status') not in TERMINAL
+                                     or retained.get('native_status', 'idle') != 'idle'
+                                     or shutdown_work_active(retained)
+                                     or (confirmed['status'] == 'interrupted' and settled_deadline_result(confirmed)
+                                         and not settled_deadline_result(retained))))):
+                            return None
+                        latest['stop_requested'] = True
+                        atomic(directory / 'metadata.json', latest)
                     stopping.set()
                 else:
                     idle_since = None
@@ -1739,10 +1765,38 @@ def newer_retained_observation(retained, observed, meta):
             and older_observation(retained, observed))
 
 
-def wait_result(directory, result, request_id):
+@contextmanager
+def wait_result_control(directory, deadline):
+    with ExitStack() as stack:
+        if deadline is None:
+            stack.enter_context(locked(directory / 'control.lock'))
+        else:
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    yield False
+                    return
+                try:
+                    stack.enter_context(locked(directory / 'control.lock', blocking=False))
+                    break
+                except BlockingIOError:
+                    time.sleep(min(0.05, remaining))
+        yield True
+
+
+def wait_result(directory, result, request_id, *, receipt_deadline=None):
     # Linearize the returned cursor against send's existing control lock.
     # Never hold it while observing native network/event activity.
-    with locked(directory / 'control.lock'):
+    if (result.get('status') == 'interrupted' and result.get('reason') != 'timeout'
+            and receipt_deadline is None):
+        receipt_deadline = time.monotonic() + WAIT_TIMEOUT_RECEIPT_SECONDS
+    with wait_result_control(directory, receipt_deadline) as acquired:
+        if not acquired:
+            # Without the control lock, don't attribute a cancellation or
+            # adopt another cursor from an unqualified metadata read.
+            unresolved = {} if result.get('reason') == 'timeout' else {'timeout_attribution_unresolved': True}
+            return {**result, **unresolved, 'run_id': directory.name,
+                    'pricing_warning': result.get('pricing_warning')}
         meta = read(directory)
         if meta.get('current_request_id') == request_id:
             retained = meta.get('current_result') or {}
@@ -1767,7 +1821,7 @@ def wait_result(directory, result, request_id):
         await_receipt = (meta.get('current_request_id') == request_id and unsettled_interruption(result, meta)
                          and (has_pending_timeout_receipt(meta) or timeout_receipt_occupied(directory)))
     if await_receipt:
-        result, meta = await_timeout_receipt(directory, result, meta)
+        result, meta = await_timeout_receipt(directory, result, meta, deadline=receipt_deadline)
     elif meta.get('current_request_id') != request_id:
         result = superseded_wait_result(request_id, meta)
     result = with_timeout_diagnostic(result, meta)
@@ -1792,11 +1846,12 @@ def has_pending_timeout_receipt(meta):
     return bool(pending.get('timeout_seconds') and pending.get('request_id') == meta.get('current_request_id'))
 
 
-def await_timeout_receipt(directory, result, saved):
+def await_timeout_receipt(directory, result, saved, *, deadline=None):
     # The owner must be able to take control.lock. Neither a busy control lock nor
     # an occupied receipt claim can extend this receipt-only grace period.
     cursor = ('session_id', 'current_request_id', 'latest_turn')
-    deadline = time.monotonic() + WAIT_TIMEOUT_RECEIPT_SECONDS
+    if deadline is None:
+        deadline = time.monotonic() + WAIT_TIMEOUT_RECEIPT_SECONDS
     saw_pending = has_pending_timeout_receipt(saved)
     while (remaining := deadline - time.monotonic()) > 0:
         time.sleep(min(0.05, remaining))
@@ -1866,18 +1921,21 @@ def wait_once(directory, request_id=None):
         if read(directory).get('current_request_id') != meta['current_request_id']:
             raise RequestAdvanced()
         observe(directory, event)
+    receipt_deadline = None
     try:
         result = client(directory).wait(
             meta['session_id'], meta['current_request_id'], observer=observer, timeout=5)
         if result.get('wait_timed_out'):
             result = status(directory)  # Recheck retained state between bounded observations.
         else:
+            if result.get('status') == 'interrupted':
+                receipt_deadline = time.monotonic() + WAIT_TIMEOUT_RECEIPT_SECONDS
             remember(directory, result)
     except RequestAdvanced:
         result = {'status': 'superseded', 'request_id': meta['current_request_id']}
     except OSError:
         result = status(directory)  # Terminal receipt survives idle server reaping.
-    return wait_result(directory, result, meta.get('current_request_id'))
+    return wait_result(directory, result, meta.get('current_request_id'), receipt_deadline=receipt_deadline)
 
 
 def start(args):
@@ -1969,6 +2027,10 @@ def require_control_result(directory, saved, *, observed=None):
     request = latest.get('current_request_id')
     pending_timeout = latest.get('pending_timeout_cancellation') or {}
     if request and pending_timeout.get('request_id') == request:
+        if latest.get('manual_abort_uncertain') == request:
+            raise ValueError('Prior request has unresolved timeout attribution; controls were not changed. '
+                             'Confirm backend shutdown or wait for idle reaping, then run cancel on the stopped '
+                             'worker before retrying. A live cancel does not clear competing abort evidence.')
         raise ValueError('Prior request has unresolved timeout attribution; controls were not changed. '
                          'Wait for a definitive result or explicitly cancel, then retry.')
     retained = latest.get('current_result') or {}
@@ -2301,7 +2363,7 @@ def finish_shutdown(directory, api, meta):
         signalled = signal_after_shutdown_result(directory, meta, observed)
     else:
         signalled = signal_owned(meta, 'owner', signal.SIGTERM) or signal_owned(meta, 'native_server', signal.SIGTERM)
-    wait_for_shutdown(directory, meta, signalled, deadline)
+    wait_for_shutdown(directory, meta, signalled, time.monotonic() + SHUTDOWN_EXIT_SECONDS)
 
 
 def main(argv=None):

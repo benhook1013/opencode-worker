@@ -545,6 +545,58 @@ class ReviewRegressions(unittest.TestCase):
         self.assertEqual(live.status(self.directory)['text'], 'final answer')
         self.assertEqual(live.wait(self.directory)['text'], 'final answer')
 
+    def test_reaper_rechecks_when_final_interruption_does_not_supersede_retained_activity(self):
+        live.update(self.directory, idle_reap_seconds=1)
+        api, stopping = mock.Mock(), threading.Event()
+        provisional_idle = {'request_id': 'm', 'status': 'incomplete', 'native_status': 'idle',
+                            'incomplete_reason': 'idle_unfinished_assistant'}
+        stamp = {'request_id': 'm', 'session_id': 's', 'observed_boot_id': 'boot'}
+        running = {**stamp, 'status': 'running', 'native_status': 'busy',
+                   'observation_started_at_ns': 12, 'observed_at_ns': 24}
+        interruption = {**stamp, 'status': 'interrupted', 'native_status': 'idle',
+                        'observation_started_at_ns': 10, 'observed_at_ns': 20}
+
+        def overlapping_idle(*args):
+            live.remember(self.directory, running)
+            return interruption
+
+        api.snapshot.side_effect = overlapping_idle
+        with mock.patch.object(live.time, 'monotonic', return_value=12):
+            since = live.reconcile_owner_snapshot(self.directory, api, 's', live.read(self.directory),
+                                                  provisional_idle, ('m', 10), stopping)
+        self.assertIsNone(since)
+        self.assertFalse(stopping.is_set())
+        self.assertFalse(live.read(self.directory).get('stop_requested'))
+        self.assertEqual(live.read(self.directory)['current_result'], running)
+
+        later = {**interruption, 'observation_started_at_ns': 25, 'observed_at_ns': 30}
+        api.snapshot.side_effect = None
+        api.snapshot.return_value = later
+        with mock.patch.object(live.time, 'monotonic', return_value=13):
+            since = live.reconcile_owner_snapshot(self.directory, api, 's', live.read(self.directory),
+                                                  later, since, stopping)
+        with mock.patch.object(live.time, 'monotonic', return_value=14):
+            live.reconcile_owner_snapshot(self.directory, api, 's', live.read(self.directory),
+                                          later, since, stopping)
+        self.assertTrue(stopping.is_set())
+        self.assertEqual(live.read(self.directory)['current_result'], later)
+
+    def test_reaper_can_stop_with_an_already_retained_interruption(self):
+        retained = {'request_id': 'm', 'session_id': 's', 'status': 'interrupted',
+                    'native_status': 'idle', 'text': 'retained partial output'}
+        live.remember(self.directory, retained)
+        live.update(self.directory, idle_reap_seconds=1)
+        provisional = {'request_id': 'm', 'session_id': 's', 'status': 'incomplete',
+                       'native_status': 'idle', 'incomplete_reason': 'idle_unfinished_assistant'}
+        api, stopping = mock.Mock(), threading.Event()
+        api.snapshot.return_value = provisional
+        with mock.patch.object(live.time, 'monotonic', return_value=12):
+            live.reconcile_owner_snapshot(self.directory, api, 's', live.read(self.directory),
+                                          provisional, ('m', 10), stopping)
+        self.assertTrue(stopping.is_set())
+        self.assertTrue(live.read(self.directory)['stop_requested'])
+        self.assertEqual(live.read(self.directory)['current_result'], retained)
+
     def test_controls_validate_before_stopping_idle_backend(self):
         from argparse import Namespace
         args = Namespace(timeout=-1, max_steps=None, max_output_tokens=None,
@@ -596,6 +648,13 @@ class ReviewRegressions(unittest.TestCase):
                 self.assertEqual(meta['pending_timeout_cancellation'], pending)
                 self.assertNotIn('controls_pending', meta)
                 self.assertEqual(settings.read_text(), 'original settings')
+
+    def test_controls_identify_stopped_worker_recovery_for_competing_aborts(self):
+        pending = {'request_id': 'm', 'timeout_seconds': 2}
+        live.update(self.directory, pending_timeout_cancellation=pending, manual_abort_uncertain='m')
+        with self.assertRaisesRegex(ValueError, 'run cancel on the stopped worker.*live cancel does not clear'):
+            live.require_control_result(self.directory, live.read(self.directory))
+        self.assertEqual(live.read(self.directory)['pending_timeout_cancellation'], pending)
 
     def test_controls_require_durable_timeout_projection_before_signal_or_settings(self):
         from argparse import Namespace

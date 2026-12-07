@@ -254,6 +254,55 @@ class LiveLatchShutdownTests(unittest.TestCase):
                 # The other subtest starts with the same original worker cursor.
                 live.update(self.directory, current_request_id='m', latest_turn=self.turn.name)
 
+    def test_shutdown_retains_quota_result_when_credit_guard_is_unavailable(self):
+        result = self.error_result()
+        api = mock.Mock()
+        api.abort.return_value = False
+        api.cancellation_status.return_value = 'idle'
+        api.cancellation_snapshot.return_value = result
+        (self.root / 'credit-guard.json').unlink()
+
+        def signal(*args):
+            self.assertEqual(live.read(self.directory)['current_result'], result)
+            with self.assertRaisesRegex(ValueError, 'API dispatch refused'):
+                worker.credit_preflight()
+            self.publish_stopped_while_signalling()
+            return True
+
+        with (mock.patch.object(live, 'client', return_value=api),
+              mock.patch.object(live, 'signal_owned', side_effect=signal) as stopped,
+              contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(live.main(['shutdown', self.directory.name]), 0)
+        stopped.assert_called_once()
+        self.assertIn('update the shared credit guard after retaining the final result', errors.getvalue())
+        self.assertFalse(live.read(self.directory).get('credit_latched_errors'))
+
+    def test_shutdown_exit_budget_starts_after_the_signal(self):
+        result = {'request_id': 'm', 'status': 'interrupted', 'native_status': 'idle'}
+        api = mock.Mock()
+        api.cancellation_snapshot.return_value = result
+        meta = live.read(self.directory)
+        now = 100.0
+
+        def snapshot(session, request):
+            nonlocal now
+            now += live.SHUTDOWN_IDLE_SECONDS
+            return result
+
+        def signal(*args):
+            nonlocal now
+            now += 1
+            return True
+
+        api.cancellation_snapshot.side_effect = snapshot
+        with (mock.patch.object(live.time, 'monotonic', side_effect=lambda: now),
+              mock.patch.object(live, 'observe_shutdown_idle') as idle,
+              mock.patch.object(live, 'signal_owned', side_effect=signal),
+              mock.patch.object(live, 'wait_for_shutdown') as exit_wait):
+            live.finish_shutdown(self.directory, api, meta)
+        idle.assert_called_once_with(api, 's', 100.0 + live.SHUTDOWN_IDLE_SECONDS)
+        exit_wait.assert_called_once_with(self.directory, meta, True, now + 10)
+
     def test_shutdown_does_not_signal_without_idle_confirmation(self):
         api = mock.Mock()
         api.abort.return_value = False
