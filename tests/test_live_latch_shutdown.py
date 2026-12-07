@@ -127,6 +127,7 @@ class LiveLatchShutdownTests(unittest.TestCase):
                 api.cancellation_snapshot.return_value = result
                 if failure == 'fallback_sync':
                     api.cancellation_snapshot.side_effect = OSError('final observation unavailable')
+                    api.cancellation_shutdown_idle.return_value = True
 
                 def write(path, data):
                     if (failure == 'metadata' and path.name == 'metadata.json'
@@ -145,7 +146,7 @@ class LiveLatchShutdownTests(unittest.TestCase):
                 fallback_sync_attempts = []
 
                 def sync(path):
-                    if failure == 'fallback_sync' and path == self.directory and api.cancellation_status.call_count == 2:
+                    if failure == 'fallback_sync' and path == self.directory and api.cancellation_shutdown_idle.call_count == 1:
                         fallback_sync_attempts.append(path)
                         if inject_fallback_sync_failure:
                             raise OSError('retained metadata directory sync failed')
@@ -174,7 +175,7 @@ class LiveLatchShutdownTests(unittest.TestCase):
                             # Same retained diagnostic result and unavailable snapshot:
                             # only the directory sync outcome differs on this retry.
                             inject_fallback_sync_failure = False
-                            api.cancellation_status.reset_mock()
+                            api.cancellation_shutdown_idle.reset_mock()
                             self.assertEqual(live.main(['shutdown', self.directory.name]), 0)
                             self.assertEqual(fallback_sync_attempts, [self.directory, self.directory])
                             stopped.assert_called_once()
@@ -270,15 +271,16 @@ class LiveLatchShutdownTests(unittest.TestCase):
         live.remember(self.directory, result)
         api = mock.Mock()
         api.abort.return_value = False
-        api.cancellation_status.side_effect = [TimeoutError('first poll'), 'idle', TimeoutError('recheck poll'), 'idle']
+        api.cancellation_status.side_effect = [TimeoutError('first poll'), 'idle']
+        api.cancellation_shutdown_idle.side_effect = [TimeoutError('recheck poll'), True]
         api.cancellation_snapshot.side_effect = OSError('lost terminal observation')
 
         def signal(meta, kind, signum):
             self.assertEqual(api.mock_calls, [mock.call.abort('s'), mock.call.cancellation_status('s', deadline=mock.ANY),
                                               mock.call.cancellation_status('s', deadline=mock.ANY),
                                               mock.call.cancellation_snapshot('s', 'm'),
-                                              mock.call.cancellation_status('s', deadline=mock.ANY),
-                                              mock.call.cancellation_status('s', deadline=mock.ANY)])
+                                              mock.call.cancellation_shutdown_idle('s', deadline=mock.ANY),
+                                              mock.call.cancellation_shutdown_idle('s', deadline=mock.ANY)])
             self.publish_stopped_while_signalling()
             return True
 
@@ -336,16 +338,58 @@ class LiveLatchShutdownTests(unittest.TestCase):
                 live.update(self.directory, current_result=retained, pending_dispatch=pending)
                 api = mock.Mock()
                 api.abort.return_value = False
-                api.cancellation_status.side_effect = ['idle', recheck]
+                api.cancellation_status.return_value = 'idle'
+                api.cancellation_shutdown_idle.return_value = recheck == 'idle'
                 api.cancellation_snapshot.side_effect = OSError('lost terminal observation')
                 with (mock.patch.object(live, 'client', return_value=api),
                       mock.patch.object(live, 'signal_owned') as stopped,
                       contextlib.redirect_stderr(io.StringIO()),
                       self.assertRaisesRegex(ValueError, 'fresh idle and exact terminal evidence are required')):
                     live.main(['shutdown', self.directory.name])
-                self.assertEqual(api.cancellation_status.call_args_list, [mock.call('s', deadline=mock.ANY)] * 2)
+                api.cancellation_status.assert_called_once_with('s', deadline=mock.ANY)
+                api.cancellation_shutdown_idle.assert_called_once_with('s', deadline=mock.ANY)
                 stopped.assert_not_called()
                 self.assertEqual(live.read(self.directory)['server_lifecycle'], 'running')
+
+    def test_shutdown_snapshot_failure_preserves_backend_when_question_recheck_is_unsafe(self):
+        terminal = {'request_id': 'm', 'status': 'interrupted', 'native_status': 'idle'}
+        for questions in ([{'sessionID': 's', 'id': 'pending'}], {}, [None], OSError('questions unavailable')):
+            with self.subTest(questions=questions):
+                live.update(self.directory, current_result=terminal)
+                api = mock.Mock()
+                api.abort.return_value = False
+                api.cancellation_status.return_value = 'idle'
+                api.cancellation_snapshot.side_effect = OSError('lost terminal observation')
+                # Exercise the exact child reader with mocked transport, no process or socket.
+                child = live.NativeClient('http://127.0.0.1:1', '', str(self.root))
+                with mock.patch.object(child, 'request', side_effect=[{}, questions]) as request:
+                    api.cancellation_shutdown_idle.side_effect = (
+                        lambda session, **_: child._cancellation_shutdown_idle(session))
+                    with (mock.patch.object(live, 'client', return_value=api),
+                          mock.patch.object(live, 'signal_owned') as stopped,
+                          contextlib.redirect_stderr(io.StringIO()),
+                          self.assertRaisesRegex(ValueError, 'cleanup not confirmed')):
+                        live.main(['shutdown', self.directory.name])
+                    request.assert_has_calls([mock.call('GET', '/session/status'), mock.call('GET', '/question')])
+                api.cancellation_shutdown_idle.assert_called_once_with('s', deadline=mock.ANY)
+                stopped.assert_not_called()
+                self.assertEqual(live.read(self.directory)['server_lifecycle'], 'running')
+                self.assertEqual(live.read(self.directory)['current_result'], terminal)
+
+    def test_shutdown_question_recheck_requires_final_idle_and_budget(self):
+        child = live.NativeClient('http://127.0.0.1:1', '', str(self.root))
+        for questions, status, idle in (([], {}, True),
+                                        ([{'sessionID': 'other', 'id': 'q'}], {}, True),
+                                        ([], {'s': {'type': 'busy'}}, False)):
+            with self.subTest(questions=questions, status=status):
+                with mock.patch.object(child, 'request', side_effect=[{}, questions, status]) as request:
+                    self.assertIs(child._cancellation_shutdown_idle('s'), idle)
+                self.assertEqual(request.call_args_list, [mock.call('GET', '/session/status'),
+                                                         mock.call('GET', '/question'),
+                                                         mock.call('GET', '/session/status')])
+        with mock.patch.object(child, '_cancellation_observation', return_value={'result': True}) as bounded:
+            self.assertIs(child.cancellation_shutdown_idle('s', deadline=123.0), True)
+        bounded.assert_called_once_with('shutdown_idle', 's', deadline=123.0)
 
     def test_shutdown_does_not_signal_when_post_idle_snapshot_shows_activity(self):
         for activity in ({'status': 'running', 'native_status': 'busy'},

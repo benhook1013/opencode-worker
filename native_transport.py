@@ -251,6 +251,36 @@ class NativeClient:
             self._invalidate_session_idle_evidence(session_id)
         return status
 
+    def cancellation_shutdown_idle(self, session_id, *, deadline):
+        """Bounded fresh idle and no-questions evidence for shutdown recovery."""
+        try:
+            observation = self._cancellation_observation('shutdown_idle', session_id, deadline=deadline)
+            if not isinstance(observation, dict) or not isinstance(observation.get('result'), bool):
+                raise ValueError('Malformed native shutdown observation')
+            idle = observation['result']
+        except (OSError, ValueError):
+            self._invalidate_session_idle_evidence(session_id)
+            raise
+        if not idle:
+            self._invalidate_session_idle_evidence(session_id)
+        return idle
+
+    def _cancellation_shutdown_idle(self, session_id):
+        status = self.request('GET', '/session/status').get(session_id, {'type': 'idle'})['type']
+        if status != 'idle':
+            return False
+        questions = self.request('GET', '/question')
+        if (not isinstance(questions, list)
+                or any(not isinstance(q, dict) or not isinstance(q.get('sessionID'), str)
+                       or not q['sessionID'] or not isinstance(q.get('id'), str) or not q['id'] for q in questions)):
+            raise ValueError('Malformed native question observation')
+        if any(q['sessionID'] == session_id for q in questions):
+            return False
+        # Match snapshot's final question/status observations; never let the
+        # initial idle sample stand in for status after checking questions.
+        status = self.request('GET', '/session/status').get(session_id, {'type': 'idle'})['type']
+        return status == 'idle'
+
     def message_absent(self, session_id, message_id):
         """Verify an exact native message is absent from an authenticated session."""
         return self._cancellation_observation('message_absent', session_id, message_id=message_id)['result']
@@ -328,8 +358,22 @@ class NativeClient:
             seen.add(cursor)
             path = f'/session/{session_id}/message?limit=100&before=' + urllib.parse.quote(cursor, safe='')
 
-    def snapshot(self, session_id, message_id):
-        started_at_ns = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
+    def _snapshot_inputs(self, session_id, message_id, bounded_cancellation):
+        if bounded_cancellation:
+            # The first history read in an idle snapshot is discarded. Probe
+            # only the latest page before that first idle sample, so the
+            # bounded child can spend its budget on one authoritative walk.
+            session_path = '/session/' + urllib.parse.quote(session_id, safe='')
+            self.request('GET', session_path + '/message?limit=1')
+            self.questions(session_id)
+            native = self.request('GET', '/session/status').get(session_id, {'type': 'idle'})['type']
+            if native == 'idle':
+                # Never infer sameness from the probe. Read the full request
+                # suffix after idle and verify state/questions again.
+                messages = self.messages_since(session_id, message_id)
+                questions = self.questions(session_id)
+                native = self.request('GET', '/session/status').get(session_id, {'type': 'idle'})['type']
+                return messages, questions, native
         messages = self.messages_since(session_id, message_id)
         questions = self.questions(session_id)
         native = self.request('GET', '/session/status').get(session_id, {'type': 'idle'})['type']
@@ -339,6 +383,11 @@ class NativeClient:
             messages = self.messages_since(session_id, message_id)
             questions = self.questions(session_id)
             native = self.request('GET', '/session/status').get(session_id, {'type': 'idle'})['type']
+        return messages, questions, native
+
+    def snapshot(self, session_id, message_id, *, bounded_cancellation=False):
+        started_at_ns = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
+        messages, questions, native = self._snapshot_inputs(session_id, message_id, bounded_cancellation)
         if questions or native != 'idle':
             self._invalidate_request_idle_evidence((session_id, message_id))
         observed_at_ns = time.monotonic_ns()
@@ -546,6 +595,9 @@ def _cancellation_observation_child():
         status = api.request('GET', '/session/status').get(session, {'type': 'idle'})['type']
         json.dump({'result': status}, sys.stdout)
         return
+    if payload['operation'] == 'shutdown_idle':
+        json.dump({'result': api._cancellation_shutdown_idle(session)}, sys.stdout)
+        return
     if payload['operation'] == 'message_absent':
         json.dump({'result': api._message_absent(session, payload['message_id'])}, sys.stdout)
         return
@@ -559,7 +611,7 @@ def _cancellation_observation_child():
         api.dispatch_context[key] = payload['dispatch']
     if payload['idle'] is not None:
         api.idle_unfinished[key] = tuple(payload['idle'])
-    result = api.snapshot(*key)
+    result = api.snapshot(*key, bounded_cancellation=True)
     json.dump({'result': result, 'idle': api.idle_unfinished.get(key)}, sys.stdout)
 
 

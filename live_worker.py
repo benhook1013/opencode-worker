@@ -287,8 +287,9 @@ def timeout_active_conflicts_with_interruption(active, idle, meta):
     if (not active or not request or not session
             or active.get('request_id') != request or idle.get('request_id') != request
             or active.get('session_id', session) != session or idle.get('session_id', session) != session
-            or active.get('status') not in {'running', 'interrupted', 'failed'}
-            or active.get('native_status') not in {'busy', 'retry'}
+            or not ((active.get('status') == 'needs_input' and active.get('questions'))
+                    or (active.get('status') in {'running', 'interrupted', 'failed'}
+                        and active.get('native_status') in {'busy', 'retry'}))
             or idle.get('status') != 'interrupted' or not settled_deadline_result(idle)):
         return False
     # The finishing stamp is taken after the status read. Only a disjoint,
@@ -648,6 +649,15 @@ def retry_timeout_ack(directory, evidence):
         commit_retained_timeout(directory, meta, active_observation=evidence.get('active_interruption'))
 
 
+def invalidate_saved_timeout_interruption(evidence, active, meta):
+    saved = evidence.get('result')
+    if saved and timeout_active_conflicts_with_interruption(active, saved, meta):
+        # The ACK is still usable; this previously observed idle result is not.
+        evidence['busy_execution'] = bool(evidence.get('busy_execution') or saved.get('execution_observed'))
+        evidence['result'] = None
+        evidence['active_interruption'] = active
+
+
 def enforce_after_ack_receipt_failure(directory, api, session, meta, timeout_retry):
     evidence = timeout_retry.evidence
     request_id = evidence['request_id']
@@ -665,15 +675,19 @@ def enforce_after_ack_receipt_failure(directory, api, session, meta, timeout_ret
     if observed.get('request_id') is None:
         retained = read(directory).get('current_result') or {}
         exact = retained.get('request_id') == request_id and retained.get('session_id', session) == session
+        if exact and shutdown_work_active(retained):
+            invalidate_saved_timeout_interruption(evidence, retained, meta)
         if ((exact and shutdown_work_active(retained))
                 or (not evidence.get('result') and not (exact and settled_deadline_result(retained)))):
             api.abort(session)  # Observation unavailable; retain only the original ACK as evidence.
         return
     if shutdown_work_active(observed):
         # The current assistant can be terminal while native work is still active.
+        invalidate_saved_timeout_interruption(evidence, observed, meta)
         api.abort(session)
     elif observed.get('status') == 'interrupted' and settled_deadline_result(observed):
-        if not meta.get('pending_dispatch') or observed.get('execution_observed') or evidence.get('busy_execution'):
+        if (not timeout_active_conflicts_with_interruption(evidence.get('active_interruption'), observed, meta)
+                and (not meta.get('pending_dispatch') or observed.get('execution_observed') or evidence.get('busy_execution'))):
             evidence['result'] = observed
     elif settled_deadline_result(observed):
         timeout_retry.close()
@@ -700,18 +714,20 @@ def retry_deadline_evidence(directory, api, session, meta, timeout_retry):
             observed = {}
         if observed.get('request_id') == request_id and observed.get('session_id', session) == session:
             if shutdown_work_active(observed):
+                invalidate_saved_timeout_interruption(evidence, observed, meta)
                 api.abort(session)
-                return True  # The new abort enforces the deadline without changing the saved evidence.
+                return True  # A new abort enforces the deadline, but proves no idle settlement.
             if settled_deadline_result(observed):
                 if observed['status'] != 'interrupted':
                     timeout_retry.close()
                     return False
-                if evidence['result'].get('execution_observed'):
-                    evidence['busy_execution'] = True
-                evidence['result'] = observed
-                if remember_evidence():
-                    timeout_retry.close()
-                    return False
+                if not timeout_active_conflicts_with_interruption(evidence.get('active_interruption'), observed, meta):
+                    if evidence['result'].get('execution_observed'):
+                        evidence['busy_execution'] = True
+                    evidence['result'] = observed
+                    if remember_evidence():
+                        timeout_retry.close()
+                        return False
     try:
         retry_timeout_ack(directory, evidence)
     except OSError:
@@ -999,6 +1015,8 @@ def remember(directory, result, *, report_projection_failure=False, timeout_retr
         pending = meta.get('pending_timeout_cancellation') or {}
         if ((pending.get('request_id') == result['request_id'] or timeout_retry)
                 and timeout_active_conflicts_with_interruption(prior, result, meta)):
+            return False
+        if timeout_retry and timeout_active_conflicts_with_interruption(timeout_retry.get('active_interruption'), result, meta):
             return False
         if older_observation(prior, result) and not (
                 timeout_retry and idle_observation_overlaps_interruption(prior, result)):
@@ -1524,6 +1542,9 @@ def _send(directory, task, submission_id=None, *, staged=None):
                         or retained.get('session_id', meta['session_id']) != meta['session_id']
                         or result_outcome(retained) != prior_outcome
                         or (fresh_prior is not None
+                            # First admission preserves a definitive interruption when the
+                            # same request has only a provisional idle observation.
+                            and not preserves_retained_interruption(retained, fresh_prior, latest)
                             and result_outcome(with_timeout_diagnostic(fresh_prior, latest)) != prior_outcome)):
                     raise ValueError('Prior request changed during staging; native dispatch was not sent. '
                                      'Retry the same task and submission ID after verifying the prior request is terminal and idle.')
@@ -2093,7 +2114,10 @@ def signal_after_shutdown_result(directory, saved, observed):
 def observe_shutdown_idle(api, session, deadline, *, recheck=False):
     while time.monotonic() < deadline:
         try:
-            idle = api.cancellation_status(session, deadline=deadline) == 'idle'
+            if recheck:
+                idle = api.cancellation_shutdown_idle(session, deadline=deadline) is True
+            else:
+                idle = api.cancellation_status(session, deadline=deadline) == 'idle'
         except TimeoutError:
             pass
         else:

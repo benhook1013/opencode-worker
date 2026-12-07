@@ -100,6 +100,26 @@ class DurableIdleTests(unittest.TestCase):
                 self.assertEqual(current['status'], 'queued')
                 self.assertEqual(current['idle_unfinished_evidence']['since'], 113)
 
+    def test_busy_or_question_cancellation_snapshot_clears_existing_idle_interval(self):
+        old = self.terminal()
+        for state in ({'native_status': 'busy', 'questions': [], 'status': 'running'},
+                      {'native_status': 'idle', 'questions': [{'id': 'pending'}], 'status': 'needs_input'}):
+            with self.subTest(state=state):
+                api = self.client()
+                self.seed_sibling_idle_evidence(api)
+                seeded = self.snapshot(api, 100)
+                self.assertEqual(seeded['status'], 'queued')
+                self.assertEqual(seeded['idle_unfinished_evidence']['since'], 100)
+
+                result = {**old, **state}
+                with patch.object(api, '_cancellation_observation', return_value={'result': result, 'idle': None}):
+                    self.assertEqual(api.cancellation_snapshot('s', 'm')['status'], state['status'])
+
+                self.assert_sibling_idle_evidence_remains(api)
+                current = self.snapshot(api, 113)
+                self.assertEqual(current['status'], 'queued')
+                self.assertEqual(current['idle_unfinished_evidence']['since'], 113)
+
     def test_other_request_session_boot_or_unknown_boot_cannot_restore(self):
         result = self.terminal()
         for field, value, boot in [('request_id', 'other', 'boot-one'),

@@ -68,9 +68,9 @@ class OverflowReplayTests(unittest.TestCase):
         for created, message in enumerate(messages, start=1):
             message['info'].setdefault('time', {})['created'] = created
 
-        self.assertEqual([m['info']['id'] for m in transport.request_assistants(messages, 'a')], ['e'])
+        self.assertEqual([m['info']['id'] for m in transport.request_assistants(messages[::-1], 'a')], ['e'])
         client = transport.NativeClient('http://127.0.0.1:1', 'fixture', '/fixture')
-        with patch.object(client, 'messages_since', return_value=messages), \
+        with patch.object(client, 'messages_since', side_effect=lambda *_args: messages[::-1]), \
                 patch.object(client, 'request', side_effect=lambda _method, path: [] if path == '/question' else {}):
             result = client.snapshot('session', 'ab')
             self.assertTrue(result['current_user_request_observed'])
