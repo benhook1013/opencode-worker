@@ -2503,6 +2503,25 @@ class ReviewRegressions(unittest.TestCase):
         self.assertEqual(live.read(self.directory)['pending_timeout_cancellation'], pending)
         self.assertEqual(json.loads((self.turn / 'status.json').read_text()), retained)
 
+    def test_distinct_send_explains_stopped_cancel_for_competing_abort_evidence(self):
+        pending = {'request_id': 'm', 'timeout_seconds': 2}
+        retained = {'request_id': 'm', 'session_id': 's', 'status': 'interrupted', 'native_status': 'idle'}
+        live.update(self.directory, current_result=retained, pending_timeout_cancellation=pending,
+                    manual_abort_uncertain='m')
+        api = mock.Mock()
+        api.snapshot.return_value = retained
+        with (mock.patch.object(worker, 'STATE', self.root), mock.patch.object(live, 'ensure_server'),
+              mock.patch.object(live, 'client', return_value=api)):
+            with worker.credit_lock():
+                worker.credit_save(False, None)
+            with self.assertRaisesRegex(ValueError, r'Confirm backend shutdown or wait for idle reaping, '
+                                       r'then run cancel on the stopped worker.*A live cancel does not clear'):
+                live.send(self.directory, 'new task', 'new')
+        api.stage.assert_not_called()
+        api.dispatch.assert_not_called()
+        self.assertEqual(live.read(self.directory)['pending_timeout_cancellation'], pending)
+        self.assertEqual(live.read(self.directory)['manual_abort_uncertain'], 'm')
+
     def test_distinct_send_rejects_definitive_snapshot_that_lost_to_newer_active_result(self):
         retained = {'request_id': 'm', 'status': 'running', 'native_status': 'busy',
                     'observed_boot_id': 'boot', 'observed_at_ns': 20, 'text': 'active'}

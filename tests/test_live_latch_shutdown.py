@@ -546,6 +546,48 @@ class LiveLatchShutdownTests(unittest.TestCase):
         self.assertIsNone(meta['pending_dispatch'])
         self.assertEqual(meta['current_result'], {**interrupted, **live.batch.timeout_diagnostic(2)})
 
+    def test_stopped_cancel_syncs_visible_confirmation_before_clearing_pending(self):
+        pending = {'request_id': 'm', 'timeout_seconds': 2}
+        interrupted = {'request_id': 'm', 'status': 'interrupted', 'text': 'partial',
+                       'execution_observed': True}
+        live.remember(self.directory, interrupted)
+        live.update(self.directory, server_lifecycle='stopped', pending_timeout_cancellation=pending,
+                    pending_dispatch=self.turn.name)
+        receipt = self.turn / 'receipt.json'
+        live.atomic(receipt, {'request_id': 'm', 'dispatch_status': 'pending'})
+        atomic = live.atomic
+        original_sync = worker.sync_directory
+
+        def interrupted_confirm(path, value):
+            atomic(path, value)
+            if path == receipt and value.get('dispatch_status') == 'confirmed':
+                raise OSError('visible confirmation not synced')
+
+        def fail_visible_confirmation(path):
+            if path == self.turn and json.loads(receipt.read_text())['dispatch_status'] == 'confirmed':
+                raise OSError('visible confirmation not synced')
+            return original_sync(path)
+
+        with (mock.patch.object(live, 'client') as client,
+              mock.patch.object(live, 'ensure_server') as launch,
+              contextlib.redirect_stdout(io.StringIO())):
+            for interruption in (mock.patch.object(live, 'atomic', side_effect=interrupted_confirm),
+                                 mock.patch.object(worker, 'sync_directory', side_effect=fail_visible_confirmation)):
+                with interruption, self.assertRaisesRegex(
+                        ValueError, 'pending timeout was retained.*visible confirmation not synced'):
+                    live.main(['cancel', self.directory.name])
+                self.assertEqual(json.loads(receipt.read_text())['dispatch_status'], 'confirmed')
+                meta = live.read(self.directory)
+                self.assertEqual(meta['pending_timeout_cancellation'], pending)
+                self.assertEqual(meta['pending_dispatch'], self.turn.name)
+            self.assertEqual(live.main(['cancel', self.directory.name]), 0)
+        client.assert_not_called()
+        launch.assert_not_called()
+        meta = live.read(self.directory)
+        self.assertEqual(meta['request_cancellation'], pending)
+        self.assertIsNone(meta['pending_timeout_cancellation'])
+        self.assertIsNone(meta['pending_dispatch'])
+
     def test_stopped_cancel_does_not_touch_replacement_cursor(self):
         pending = {'request_id': 'm', 'timeout_seconds': 2}
         live.update(self.directory, server_lifecycle='stopped', pending_timeout_cancellation=pending)
@@ -702,7 +744,7 @@ class LiveLatchShutdownTests(unittest.TestCase):
 
     def test_shutdown_accepts_durable_exact_idle_dispatch_refusal_without_replay(self):
         idle = {'session_id': 's', 'request_id': 'staged', 'native_status': 'idle', 'status': 'queued',
-                'questions': [], 'execution_observed': False,
+                'questions': [], 'execution_observed': False, 'current_user_request_observed': False,
                 'observed_boot_id': 'boot', 'observation_started_at_ns': 25, 'observed_at_ns': 40}
         outcomes = ('refused', 'lost response', 'sync failure', 'questions', 'different request',
                     'prepared message present', 'absence unavailable', 'contradictory observation',

@@ -134,3 +134,33 @@ class TimeoutQuestionRetryTests(unittest.TestCase):
         self.assertEqual(live.read(self.directory)['request_cancellation'], self.ack)
         api.cancellation_snapshot.assert_not_called()
         api.abort.assert_not_called()
+
+    def test_wait_selects_overlapping_activity_with_claim_only(self):
+        idle = self.observation('interrupted', 'idle', 10, 50)
+        running = self.observation('running', 'busy', 30, 45)
+        question = {**running, 'status': 'needs_input', 'native_status': 'idle',
+                    'questions': [{'id': 'pending'}]}
+        later_idle = self.observation('interrupted', 'idle', 51, 60)
+        for active in (running, question):
+            for during_grace in (False, True):
+                with self.subTest(status=active['status'], during_grace=during_grace):
+                    live.update(self.directory, current_result=idle if during_grace else active,
+                                pending_timeout_cancellation=None, request_cancellation=None)
+                    elapsed = 0
+
+                    def owner_step(seconds):
+                        nonlocal elapsed
+                        if not elapsed:
+                            live.update(self.directory, current_result=active)
+                        elapsed += seconds
+
+                    with closing(live.TimeoutReceiptRetry(self.directory)) as retry, retry.attempt() as error:
+                        self.assertIsNone(error)
+                        self.assertTrue(live.timeout_receipt_occupied(self.directory))
+                        with (mock.patch.object(live.time, 'monotonic', side_effect=lambda: elapsed),
+                              mock.patch.object(live.time, 'sleep', side_effect=owner_step)):
+                            result = live.wait_result(self.directory, idle, 'm')
+                            self.assertEqual(result['status'], active['status'])
+                            self.assertNotIn('timeout_attribution_unresolved', result)
+                            self.assertIsNone(live.read(self.directory).get('pending_timeout_cancellation'))
+                            self.assertEqual(live.wait_result(self.directory, later_idle, 'm')['status'], 'interrupted')
