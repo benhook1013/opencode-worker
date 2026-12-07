@@ -46,6 +46,52 @@ class TimeoutQuestionRetryTests(unittest.TestCase):
         self.assertTrue(live.remember(self.directory, later))
         self.assertEqual(live.read(self.directory)['request_cancellation'], self.ack)
 
+    def test_remember_replaces_unsettled_busy_interruption_with_newer_exact_question(self):
+        busy = self.observation('interrupted', 'busy', 10, 20)
+        question = {**self.observation('needs_input', 'idle', 30, 45), 'questions': [{'id': 'q'}]}
+        live.update(self.directory, current_result=busy, pending_timeout_cancellation=self.ack)
+        for invalid in ({**question, 'request_id': 'other'}, {**question, 'session_id': 'other'},
+                        {**question, 'observed_at_ns': 19}, {**question, 'questions': []}):
+            live.remember(self.directory, invalid)
+            self.assertEqual(live.read(self.directory)['current_result'], busy)
+        self.assertTrue(live.remember(self.directory, question))
+        latest = live.read(self.directory)
+        self.assertEqual(latest['current_result'], question)
+        self.assertEqual(latest['pending_timeout_cancellation'], self.ack)
+        self.assertIsNone(latest.get('request_cancellation'))
+
+    def test_wait_uses_active_overlap_retained_by_timeout_commit(self):
+        idle = self.observation('interrupted', 'idle', 10, 50)
+        active = self.observation('running', 'busy', 30, 45)
+        later_idle = self.observation('interrupted', 'idle', 51, 60)
+        for during_grace in (False, True):
+            with self.subTest(during_grace=during_grace):
+                live.update(self.directory, current_result=idle, request_cancellation=None,
+                            pending_timeout_cancellation=self.ack)
+                elapsed = 0
+
+                def reconcile():
+                    with live.locked(self.directory / 'metadata.lock'):
+                        meta = live.read(self.directory)
+                        live.commit_retained_timeout(self.directory, meta, active_observation=active)
+
+                def owner_step(seconds):
+                    nonlocal elapsed
+                    if not elapsed:
+                        reconcile()
+                    elapsed += seconds
+
+                if not during_grace:
+                    reconcile()
+                with (mock.patch.object(live.time, 'monotonic', side_effect=lambda: elapsed),
+                      mock.patch.object(live.time, 'sleep', side_effect=owner_step)):
+                    result = live.wait_result(self.directory, idle, 'm')
+                self.assertEqual(result['status'], 'running')
+                self.assertEqual(live.read(self.directory)['pending_timeout_cancellation'], self.ack)
+                self.assertEqual(live.wait_result(self.directory, later_idle, 'm')['status'], 'interrupted')
+                self.assertTrue(live.remember(self.directory, later_idle))
+                self.assertEqual(live.read(self.directory)['request_cancellation'], self.ack)
+
     def test_failed_saved_receipt_drops_interruption_if_fallback_observes_activity(self):
         stale = self.observation('interrupted', 'idle', 10, 50)
         active = self.observation('running', 'busy', 30, 45)

@@ -13,7 +13,7 @@ import worker
 
 class SendPriorProjectionTest(unittest.TestCase):
     def test_adoption_repairs_prior_turn_or_preserves_same_id_retry(self):
-        for fault in (None, 'text repair failed', 'directory sync failed'):
+        for fault in (None, 'text repair failed', 'directory sync failed', 'adoption failed'):
             with self.subTest(fault=fault), tempfile.TemporaryDirectory() as path, ExitStack() as mocks:
                 root = Path(path)
                 directory = root / ('a' * 32)
@@ -45,7 +45,7 @@ class SendPriorProjectionTest(unittest.TestCase):
                 def stage(*args):
                     nonlocal stage_started
                     stage_started = True
-                    if fault == 'directory sync failed':
+                    if fault in ('directory sync failed', 'adoption failed'):
                         return 'next', payload
 
                     def fail_metadata(target, value):
@@ -75,6 +75,11 @@ class SendPriorProjectionTest(unittest.TestCase):
                         raise OSError('prior directory sync failed')
                     return original_sync(target)
 
+                def fail_adoption(target, value):
+                    if target == meta_path and value.get('pending_dispatch'):
+                        raise OSError('follow-up adoption failed before replacement')
+                    return original_atomic(target, value)
+
                 api.stage.side_effect = stage
                 api.dispatch.side_effect = dispatch
                 mocks.enter_context(mock.patch.object(worker, 'STATE', root))
@@ -82,16 +87,24 @@ class SendPriorProjectionTest(unittest.TestCase):
                 mocks.enter_context(mock.patch.object(live, 'client', return_value=api))
                 worker.credit_save(False, None)
                 if fault is not None:
-                    method, failure = (('durable_text', fail_repair_text) if fault == 'text repair failed'
-                                       else ('sync_directory', fail_prior_sync))
-                    with (mock.patch.object(worker, method, side_effect=failure),
-                          self.assertRaisesRegex(ValueError, f'native dispatch was not sent.*prior {fault}')):
-                        live.send(directory, task, 'key')
+                    if fault == 'adoption failed':
+                        with (mock.patch.object(live, 'atomic', side_effect=fail_adoption),
+                              self.assertRaisesRegex(OSError, 'follow-up adoption failed before replacement')):
+                            live.send(directory, task, 'key')
+                    else:
+                        method, failure = (('durable_text', fail_repair_text) if fault == 'text repair failed'
+                                             else ('sync_directory', fail_prior_sync))
+                        with (mock.patch.object(worker, method, side_effect=failure),
+                              self.assertRaisesRegex(ValueError, f'native dispatch was not sent.*prior {fault}')):
+                            live.send(directory, task, 'key')
                     receipt_path, = directory.glob('turn-*/receipt.json')
                     receipt = json.loads(receipt_path.read_text())
                     self.assertEqual(receipt['staged_dispatch']['payload'], payload)
                     self.assertEqual(live.read(directory)['current_request_id'], 'old')
                     api.dispatch.assert_not_called()
+                    with self.assertRaisesRegex(ValueError, 'receipt blocks new submissions'):
+                        live.send(directory, 'different next task', 'different-key')
+                    self.assertEqual(json.loads(receipt_path.read_text()), receipt)
                     # Repairing local storage need not make the prior native result definitive.
                     api.cancellation_snapshot.return_value = prior
                     api.message_absent.return_value = False

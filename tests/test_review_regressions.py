@@ -2796,14 +2796,19 @@ class ReviewRegressions(unittest.TestCase):
             with (mock.patch.object(worker.os, 'fsync', side_effect=fail_consume_directory_sync),
                   self.assertRaisesRegex(OSError, 'visible before turn directory sync')):
                 live.send(self.directory, 'distinct', 'key')
-            self.assertEqual(live.read(self.directory)['current_request_id'], 'm')
             self.assertEqual(len(failed_paths), 1)
+            adopted = live.read(self.directory)
+            self.assertEqual(adopted['current_request_id'], 'next')
+            self.assertEqual(adopted['latest_turn'], failed_paths[0].name)
+            self.assertEqual(adopted['pending_dispatch'], failed_paths[0].name)
             fenced = json.loads((failed_paths[0] / 'receipt.json').read_text())
             self.assertEqual(fenced['dispatch_status'], 'pending')
             self.assertIs(fenced['dispatch_prepared_locally'], True)
             self.assertNotIn('staged_dispatch', fenced)
-            with self.assertRaisesRegex(ValueError, 'uncertain native dispatch'):
-                live.send(self.directory, 'distinct', 'key')
+            with mock.patch.object(live, 'status'):
+                for key in ('key', 'other-key'):
+                    with self.assertRaisesRegex(ValueError, 'Uncertain native dispatch'):
+                        live.send(self.directory, 'distinct', key)
         api.stage.assert_called_once()
         api.dispatch.assert_not_called()
     def test_controls_reject_starting_backend(self):

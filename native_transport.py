@@ -193,7 +193,12 @@ class NativeClient:
         return result
 
     def questions(self, session_id):
-        return [q for q in self.request('GET', '/question') if q['sessionID'] == session_id]
+        questions = self.request('GET', '/question')
+        if (not isinstance(questions, list)
+                or any(not isinstance(q, dict) or not isinstance(q.get('sessionID'), str)
+                       or not q['sessionID'] or not isinstance(q.get('id'), str) or not q['id'] for q in questions)):
+            raise ValueError('Malformed native question observation')
+        return [q for q in questions if q['sessionID'] == session_id]
 
     def reply(self, session_id, question_id, answers):
         if question_id not in {q['id'] for q in self.questions(session_id)}:
@@ -214,10 +219,13 @@ class NativeClient:
         result = response['result']
         if result['native_status'] != 'idle' or result['questions']:
             self._invalidate_request_idle_evidence(key)
-        elif response['idle'] is None:
-            self.idle_unfinished.pop(key, None)
         else:
-            self.idle_unfinished[key] = tuple(response['idle'])
+            if response.get('idle_invalidated'):
+                self._invalidate_request_idle_evidence(key)
+            if response['idle'] is None:
+                self.idle_unfinished.pop(key, None)
+            else:
+                self.idle_unfinished[key] = tuple(response['idle'])
         return result
 
     def cancellation_unsent_snapshot(self, session_id, message_id):
@@ -269,12 +277,7 @@ class NativeClient:
         status = self.request('GET', '/session/status').get(session_id, {'type': 'idle'})['type']
         if status != 'idle':
             return False
-        questions = self.request('GET', '/question')
-        if (not isinstance(questions, list)
-                or any(not isinstance(q, dict) or not isinstance(q.get('sessionID'), str)
-                       or not q['sessionID'] or not isinstance(q.get('id'), str) or not q['id'] for q in questions)):
-            raise ValueError('Malformed native question observation')
-        if any(q['sessionID'] == session_id for q in questions):
+        if self.questions(session_id):
             return False
         # Match snapshot's final question/status observations; never let the
         # initial idle sample stand in for status after checking questions.
@@ -358,6 +361,20 @@ class NativeClient:
             seen.add(cursor)
             path = f'/session/{session_id}/message?limit=100&before=' + urllib.parse.quote(cursor, safe='')
 
+    def _snapshot_state(self, session_id, message_id):
+        key = (session_id, message_id)
+        try:
+            questions = self.questions(session_id)
+            if questions:
+                self._invalidate_request_idle_evidence(key)
+            native = self.request('GET', '/session/status').get(session_id, {'type': 'idle'})['type']
+        except (OSError, ValueError):
+            self._invalidate_request_idle_evidence(key)
+            raise
+        if native != 'idle':
+            self._invalidate_request_idle_evidence(key)
+        return questions, native
+
     def _snapshot_inputs(self, session_id, message_id, bounded_cancellation):
         if bounded_cancellation:
             # The first history read in an idle snapshot is discarded. Probe
@@ -365,31 +382,25 @@ class NativeClient:
             # bounded child can spend its budget on one authoritative walk.
             session_path = '/session/' + urllib.parse.quote(session_id, safe='')
             self.request('GET', session_path + '/message?limit=1')
-            self.questions(session_id)
-            native = self.request('GET', '/session/status').get(session_id, {'type': 'idle'})['type']
+            _, native = self._snapshot_state(session_id, message_id)
             if native == 'idle':
                 # Never infer sameness from the probe. Read the full request
                 # suffix after idle and verify state/questions again.
                 messages = self.messages_since(session_id, message_id)
-                questions = self.questions(session_id)
-                native = self.request('GET', '/session/status').get(session_id, {'type': 'idle'})['type']
+                questions, native = self._snapshot_state(session_id, message_id)
                 return messages, questions, native
         messages = self.messages_since(session_id, message_id)
-        questions = self.questions(session_id)
-        native = self.request('GET', '/session/status').get(session_id, {'type': 'idle'})['type']
+        questions, native = self._snapshot_state(session_id, message_id)
         if native == 'idle':
             # Idle observed after the first read can belong to a newly finished
             # compaction/continuation. Reconcile once behind that observation.
             messages = self.messages_since(session_id, message_id)
-            questions = self.questions(session_id)
-            native = self.request('GET', '/session/status').get(session_id, {'type': 'idle'})['type']
+            questions, native = self._snapshot_state(session_id, message_id)
         return messages, questions, native
 
     def snapshot(self, session_id, message_id, *, bounded_cancellation=False):
         started_at_ns = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
         messages, questions, native = self._snapshot_inputs(session_id, message_id, bounded_cancellation)
-        if questions or native != 'idle':
-            self._invalidate_request_idle_evidence((session_id, message_id))
         observed_at_ns = time.monotonic_ns()
         ordered = ordered_messages(messages)
         candidates, last_user = _request_history(ordered, message_id)
@@ -612,7 +623,8 @@ def _cancellation_observation_child():
     if payload['idle'] is not None:
         api.idle_unfinished[key] = tuple(payload['idle'])
     result = api.snapshot(*key, bounded_cancellation=True)
-    json.dump({'result': result, 'idle': api.idle_unfinished.get(key)}, sys.stdout)
+    json.dump({'result': result, 'idle': api.idle_unfinished.get(key),
+               'idle_invalidated': key in api.restored_idle_requests}, sys.stdout)
 
 
 if __name__ == '__main__' and sys.argv[1:] == ['--cancellation-observation']:

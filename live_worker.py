@@ -1026,8 +1026,15 @@ def remember(directory, result, *, report_projection_failure=False, timeout_retr
         pending_question = result.get('status') == 'needs_input' and result.get('questions')
         resumed = (result.get('native_status') == 'busy' or result.get('status') == 'running'
                    or (prior.get('incomplete_reason') == 'dispatched_without_execution' and result.get('execution_observed')))
+        # An unsettled busy interruption is not an idle receipt. A newer exact
+        # question must remain visible while that request's timeout ACK is pending.
+        question_after_busy_timeout = (
+            pending_question and has_pending_timeout_receipt(meta) and unsettled_interruption(prior, meta)
+            and prior.get('native_status') in {'busy', 'retry'}
+            and newer_retained_observation(result, prior, meta))
         if (prior.get('status') in TERMINAL and result.get('status') not in TERMINAL
-                and not (provisional and (pending_question or resumed))):
+                and not (provisional and (pending_question or resumed))
+                and not question_after_busy_timeout):
             if provisional:
                 # Keep the terminal receipt, but replace/invalidate stability evidence
                 # when a newer native observation shows changed output or activity.
@@ -1547,7 +1554,8 @@ def _send(directory, task, submission_id=None, *, staged=None):
                             and not preserves_retained_interruption(retained, fresh_prior, latest)
                             and result_outcome(with_timeout_diagnostic(fresh_prior, latest)) != prior_outcome)):
                     raise ValueError('Prior request changed during staging; native dispatch was not sent. '
-                                     'Retry the same task and submission ID after verifying the prior request is terminal and idle.')
+                                     'Retry the same task and submission ID only when the prior request is idle and its retained outcome still matches or a provisional idle observation preserves its interruption. '
+                                     'If native reports a different definitive outcome, leave the submission held for owner inspection.')
                 if current is not None:
                     # Staging ran outside metadata.lock. An observer may have updated the
                     # prior projections without making them durable. Recheck and sync before
@@ -1557,18 +1565,15 @@ def _send(directory, task, submission_id=None, *, staged=None):
                 if retry_path:
                     payload = staged_retry_payload(retry_path, retry_receipt, latest, task)
                 consumed_receipt = {key: value for key, value in receipt.items() if key != 'staged_dispatch'}
-                if current is not None:
-                    # Preserve the prior cursor if the follow-up's proof cannot be consumed.
-                    atomic(receipt_path, consumed_receipt)
                 latest.update(current_request_id=message, latest_turn=turn.name, submitted_at=time.time(),
                     current_result=None, request_cancellation=None, session_error=None,
                     pending_timeout_cancellation=None, manual_abort_uncertain=None,
                     pending_submission=None, pending_dispatch=turn.name, status='queued')
+                # Preserve preparation proof if adoption fails before replacement.
+                # Once adopted, the durable pending cursor fences replay, even
+                # if removing the proof fails before the dispatch starts.
                 atomic(directory / 'metadata.json', latest)
-                if current is None:
-                    # A failed first adoption must leave its original proof intact.
-                    # Once adopted, the durable pending cursor prevents replay.
-                    atomic(receipt_path, consumed_receipt)
+                atomic(receipt_path, consumed_receipt)
             try:
                 api.dispatch(meta['session_id'], message, payload)
             except OSError as error:
@@ -1677,6 +1682,7 @@ def wait_result(directory, result, request_id):
             if (retained.get('request_id') == request_id
                     and not keep_interruption
                     and (newer_retained_observation(retained, result, meta)
+                         or retained_timeout_activity_supersedes(retained, result, meta)
                          or (retained.get('status') in TERMINAL
                              and result.get('status') not in TERMINAL)
                          or (not meta.get('pending_dispatch')
@@ -1741,13 +1747,24 @@ def await_timeout_receipt(directory, result, saved):
     return result, latest
 
 
+def retained_timeout_activity_supersedes(retained, observed, meta):
+    # Timeout reconciliation may retain activity whose interval ends sooner
+    # but conflicts with an overlapping idle interruption. Do not discard the
+    # exact retained result just because the observed idle read finished later.
+    # Busy terminal failures remain subject to the receipt-grace policy.
+    return (has_pending_timeout_receipt(meta) and unsettled_interruption(observed, meta)
+            and retained.get('status') in {'running', 'needs_input'}
+            and timeout_active_conflicts_with_interruption(retained, observed, meta))
+
+
 def newer_receipt_grace_result(result, meta):
     retained = meta.get('current_result') or {}
     # Newer exact running evidence keeps the waiter observing. A pending
     # question instead returns control to the caller, even during receipt grace.
     pending_question = retained.get('status') == 'needs_input' and retained.get('questions')
-    if ((settled_deadline_result(retained) or retained.get('status') in {'running', 'interrupted'}
-         or pending_question) and newer_retained_observation(retained, result, meta)):
+    if (retained_timeout_activity_supersedes(retained, result, meta)
+            or ((settled_deadline_result(retained) or retained.get('status') in {'running', 'interrupted'}
+                 or pending_question) and newer_retained_observation(retained, result, meta))):
         return retained
 
 
