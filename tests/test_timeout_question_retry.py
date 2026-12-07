@@ -135,6 +135,23 @@ class TimeoutQuestionRetryTests(unittest.TestCase):
         api.cancellation_snapshot.assert_not_called()
         api.abort.assert_not_called()
 
+    def test_wait_uses_authoritative_activity_without_timeout_grace(self):
+        running = self.observation('running', 'busy', 30, 45)
+        question = {**running, 'status': 'needs_input', 'native_status': 'idle',
+                    'questions': [{'id': 'pending'}]}
+        idle = self.observation('interrupted', 'idle', 10, 50)
+        later_idle = self.observation('interrupted', 'idle', 51, 60)
+        for active in (running, question):
+            with self.subTest(status=active['status']):
+                live.update(self.directory, current_result=active, pending_timeout_cancellation=None,
+                            request_cancellation=None)
+                with mock.patch.object(live, 'await_timeout_receipt') as grace:
+                    result = live.wait_result(self.directory, idle, 'm')
+                    self.assertEqual(result['status'], active['status'])
+                    self.assertEqual(result.get('questions'), active.get('questions'))
+                    self.assertEqual(live.wait_result(self.directory, later_idle, 'm')['status'], 'interrupted')
+                grace.assert_not_called()
+
     def test_wait_selects_overlapping_activity_with_claim_only(self):
         idle = self.observation('interrupted', 'idle', 10, 50)
         running = self.observation('running', 'busy', 30, 45)

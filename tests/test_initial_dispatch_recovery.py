@@ -121,7 +121,8 @@ class InitialDispatchRecoveryTest(unittest.TestCase):
     def test_pre_send_custody_allows_exact_shutdown_not_replay(self):
         atomic = live.atomic
         for index, failure in enumerate(('before receipt replacement', 'after receipt replacement',
-                                         'ambiguity after witness clear')):
+                                         'sync after witness clear',
+                                         'recovery after witness clear failed')):
             with self.subTest(failure=failure):
                 # Keep each simulated interruption on its own run/turn.
                 self.directory = self.root / f'{index:032x}'
@@ -133,7 +134,10 @@ class InitialDispatchRecoveryTest(unittest.TestCase):
                 self.api.reset_mock()
                 self.api.cancellation_unsent_snapshot.return_value = self.proof
 
+                clear_failed = False
+
                 def fail_pre_send(path, value):
+                    nonlocal clear_failed
                     if path.name == 'receipt.json' and 'staged_dispatch' not in value:
                         if failure == 'before receipt replacement':
                             raise OSError(failure)
@@ -143,6 +147,9 @@ class InitialDispatchRecoveryTest(unittest.TestCase):
                     if (path == self.metadata and value.get('pending_dispatch')
                             and not value.get('dispatch_not_attempted')):
                         atomic(path, value)
+                        clear_failed = True
+                        raise OSError(failure)
+                    if path == self.metadata and clear_failed and failure == 'recovery after witness clear failed':
                         raise OSError(failure)
                     return atomic(path, value)
 
@@ -155,7 +162,7 @@ class InitialDispatchRecoveryTest(unittest.TestCase):
                     for key in ('initial', 'other'):
                         with self.assertRaisesRegex(ValueError, 'Uncertain native dispatch'):
                             self.send(key=key)
-                if failure == 'ambiguity after witness clear':
+                if failure == 'recovery after witness clear failed':
                     self.assertNotIn('dispatch_not_attempted', meta)
                     self.assertFalse(live.dispatch_proved_unsent(self.directory, meta))
                     self.api.cancellation_unsent_snapshot.assert_not_called()

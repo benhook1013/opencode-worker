@@ -279,10 +279,10 @@ class NativeClient:
             return False
         if self.questions(session_id):
             return False
-        # Match snapshot's final question/status observations; never let the
-        # initial idle sample stand in for status after checking questions.
+        # Require idle on both sides of the first question read, then check
+        # again for questions that appeared during the final status read.
         status = self.request('GET', '/session/status').get(session_id, {'type': 'idle'})['type']
-        return status == 'idle'
+        return status == 'idle' and not self.questions(session_id)
 
     def message_absent(self, session_id, message_id):
         """Verify an exact native message is absent from an authenticated session."""

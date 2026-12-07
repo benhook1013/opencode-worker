@@ -310,19 +310,23 @@ def commit_retained_timeout(directory, meta, *, discard_pending=False, report_pr
     retained = meta.get('current_result') or {}
     conflict = timeout_active_conflicts_with_interruption(active_observation, retained, meta)
     session, request = meta.get('session_id'), meta.get('current_request_id')
-    older_queue = (active_observation and retained.get('status') == 'queued'
-                   and retained.get('request_id') == request and retained.get('session_id', session) == session
-                   and ((not retained.get('observed_boot_id') and retained.get('observed_at_ns') is None)
-                        or older_observation(active_observation, retained)))
-    ordered_active = (not discard_pending and has_pending_timeout_receipt(meta)
-                      and (not retained or older_queue) and active_observation and session and request
-                      and active_observation.get('session_id') == session
-                      and active_observation.get('request_id') == request
-                      and ((active_observation.get('status') == 'needs_input' and active_observation.get('questions'))
-                           or (active_observation.get('status') in {'running', 'interrupted'}
-                               and active_observation.get('native_status') in {'busy', 'retry'})))
-    if (conflict or ordered_active) and not meta.get('pending_dispatch'):
+    exact_active = (active_observation and session and request
+                    and active_observation.get('session_id') == session
+                    and active_observation.get('request_id') == request
+                    and ((active_observation.get('status') == 'needs_input' and active_observation.get('questions'))
+                         or (active_observation.get('status') in {'running', 'interrupted'}
+                             and active_observation.get('native_status') in {'busy', 'retry'})))
+    older_retained = (retained.get('request_id') == request and retained.get('session_id', session) == session
+                      and not definitive_result(retained)
+                      and ((retained.get('status') == 'queued' and not retained.get('observed_boot_id')
+                            and retained.get('observed_at_ns') is None)
+                           or older_observation(active_observation or {}, retained)))
+    pending_ack = not discard_pending and has_pending_timeout_receipt(meta)
+    ordered_active = pending_ack and exact_active and (not retained or older_retained)
+    if ordered_active or (conflict and (not meta.get('pending_dispatch') or (pending_ack and exact_active))):
         # Persist active evidence atomically with the ACK, before projections.
+        # This records activity, not acceptance: only the dispatch-confirmation
+        # path can clear a provisional dispatch or let its ACK settle.
         persist_result(directory, meta, active_observation, report_projection_failure=True)
         return
     if not conflict and (not active_observation or active_observation['status'] != 'interrupted'
@@ -1581,8 +1585,6 @@ def _send(directory, task, submission_id=None, *, staged=None):
                 receipt = retry_receipt
                 # Keep network reads outside metadata.lock and after the local durability work.
                 fresh_prior = observe_staged_retry(api, meta['session_id'], meta.get('current_request_id'), message)
-                if fresh_prior is not None:
-                    fresh_prior = preserve_provisional_partial_text(prior_result, fresh_prior, meta['session_id'])
             else:
                 message, payload = api.stage(meta['session_id'], task, meta['model'], meta['reasoning'])
                 receipt = {'request_id': message, 'session_id': meta['session_id'], 'submission_id': submission_id,
@@ -1590,6 +1592,17 @@ def _send(directory, task, submission_id=None, *, staged=None):
                            'dispatch_prepared_locally': True,
                            'staged_dispatch': {'payload': payload, 'previous': submission_cursor(meta)}}
                 atomic(receipt_path, receipt)
+                if current is not None:
+                    # The staged receipt is durable, but native activity may have
+                    # changed without updating the retained result. Read again
+                    # before adoption and leave the staged receipt on refusal.
+                    fresh_prior = api.snapshot(meta['session_id'], meta['current_request_id'])
+                    if (fresh_prior.get('request_id') != meta['current_request_id']
+                            or fresh_prior.get('session_id', meta['session_id']) != meta['session_id']
+                            or not idle_for_followup(fresh_prior)):
+                        raise ValueError('Prior request is still active; wait or cancel before a distinct submission')
+            if fresh_prior is not None:
+                fresh_prior = preserve_provisional_partial_text(prior_result, fresh_prior, meta['session_id'])
             with locked(directory / 'metadata.lock'):
                 latest = read(directory)
                 retained = latest.get('current_result') or {}
@@ -1628,9 +1641,15 @@ def _send(directory, task, submission_id=None, *, staged=None):
                 atomic(directory / 'metadata.json', latest)
                 atomic(receipt_path, consumed_receipt)
                 # Durably remove the witness under the same lock before POST.
-                # A failed clear may conservatively leave dispatch uncertain.
-                latest.pop('dispatch_not_attempted')
-                atomic(directory / 'metadata.json', latest)
+                # If replacement succeeded but its sync failed, no POST has
+                # been attempted. Restore only that exact pre-send witness.
+                dispatching = {**latest}
+                del dispatching['dispatch_not_attempted']
+                try:
+                    atomic(directory / 'metadata.json', dispatching)
+                except OSError:
+                    atomic(directory / 'metadata.json', latest)
+                    raise
             try:
                 api.dispatch(meta['session_id'], message, payload)
             except OSError as error:
@@ -1739,7 +1758,7 @@ def wait_result(directory, result, request_id):
             if (retained.get('request_id') == request_id
                     and not keep_interruption
                     and (newer_retained_observation(retained, result, meta)
-                         or retained_timeout_activity_supersedes(directory, retained, result, meta)
+                         or retained_activity_supersedes_interruption(retained, result, meta)
                          or (retained.get('status') in TERMINAL
                              and result.get('status') not in TERMINAL)
                          or (not meta.get('pending_dispatch')
@@ -1786,7 +1805,7 @@ def await_timeout_receipt(directory, result, saved):
                 latest = read(directory)
                 if any(latest.get(key) != saved.get(key) for key in cursor):
                     break
-                result = newer_receipt_grace_result(directory, result, latest) or result
+                result = newer_receipt_grace_result(result, latest) or result
                 pending = has_pending_timeout_receipt(latest)
                 saw_pending = saw_pending or pending
                 if not unsettled_interruption(result, latest) or not (pending or timeout_receipt_occupied(directory)):
@@ -1797,30 +1816,27 @@ def await_timeout_receipt(directory, result, saved):
         latest = read(directory)
     if any(latest.get(key) != saved.get(key) for key in cursor):
         return superseded_wait_result(result['request_id'], latest), latest
-    result = newer_receipt_grace_result(directory, result, latest) or result
+    result = newer_receipt_grace_result(result, latest) or result
     if unsettled_interruption(result, latest) and (
             not saw_pending or has_pending_timeout_receipt(latest) or timeout_receipt_occupied(directory)):
         result = {**result, 'timeout_attribution_unresolved': True}
     return result, latest
 
 
-def retained_timeout_activity_supersedes(directory, retained, observed, meta):
-    # Timeout reconciliation may retain activity whose interval ends sooner
-    # but conflicts with an overlapping idle interruption. Do not discard the
-    # exact retained result just because the observed idle read finished later.
-    # Busy terminal failures remain subject to the receipt-grace policy.
-    return (unsettled_interruption(observed, meta)
-            and retained.get('status') in {'running', 'needs_input'}
-            and timeout_active_conflicts_with_interruption(retained, observed, meta)
-            and (has_pending_timeout_receipt(meta) or timeout_receipt_occupied(directory)))
+def retained_activity_supersedes_interruption(retained, observed, meta):
+    # The return path must respect the same activity ordering as remember,
+    # even with no timeout receipt or claim. Busy terminal failures remain
+    # subject to the separate, bounded receipt-grace policy.
+    return (not meta.get('pending_dispatch') and retained.get('status') in {'running', 'needs_input'}
+            and timeout_active_conflicts_with_interruption(retained, observed, meta))
 
 
-def newer_receipt_grace_result(directory, result, meta):
+def newer_receipt_grace_result(result, meta):
     retained = meta.get('current_result') or {}
     # Newer exact running evidence keeps the waiter observing. A pending
     # question instead returns control to the caller, even during receipt grace.
     pending_question = retained.get('status') == 'needs_input' and retained.get('questions')
-    if (retained_timeout_activity_supersedes(directory, retained, result, meta)
+    if (retained_activity_supersedes_interruption(retained, result, meta)
             or ((settled_deadline_result(retained) or retained.get('status') in {'running', 'interrupted'}
                  or pending_question) and newer_retained_observation(retained, result, meta))):
         return retained

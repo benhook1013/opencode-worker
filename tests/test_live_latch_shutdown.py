@@ -353,8 +353,10 @@ class LiveLatchShutdownTests(unittest.TestCase):
 
     def test_shutdown_snapshot_failure_preserves_backend_when_question_recheck_is_unsafe(self):
         terminal = {'request_id': 'm', 'status': 'interrupted', 'native_status': 'idle'}
-        for questions in ([{'sessionID': 's', 'id': 'pending'}], {}, [None], OSError('questions unavailable')):
-            with self.subTest(questions=questions):
+        pending = [{'sessionID': 's', 'id': 'pending'}]
+        for samples in ([{}, pending], [{}, {}], [{}, [None]], [{}, OSError('questions unavailable')],
+                        [{}, [], {}, pending], [{}, [], {}, OSError('final questions unavailable')]):
+            with self.subTest(samples=samples):
                 live.update(self.directory, current_result=terminal)
                 api = mock.Mock()
                 api.abort.return_value = False
@@ -362,7 +364,7 @@ class LiveLatchShutdownTests(unittest.TestCase):
                 api.cancellation_snapshot.side_effect = OSError('lost terminal observation')
                 # Exercise the exact child reader with mocked transport, no process or socket.
                 child = live.NativeClient('http://127.0.0.1:1', '', str(self.root))
-                with mock.patch.object(child, 'request', side_effect=[{}, questions]) as request:
+                with mock.patch.object(child, 'request', side_effect=samples) as request:
                     api.cancellation_shutdown_idle.side_effect = (
                         lambda session, **_: child._cancellation_shutdown_idle(session))
                     with (mock.patch.object(live, 'client', return_value=api),
@@ -370,7 +372,8 @@ class LiveLatchShutdownTests(unittest.TestCase):
                           contextlib.redirect_stderr(io.StringIO()),
                           self.assertRaisesRegex(ValueError, 'cleanup not confirmed')):
                         live.main(['shutdown', self.directory.name])
-                    request.assert_has_calls([mock.call('GET', '/session/status'), mock.call('GET', '/question')])
+                    reads = [mock.call('GET', '/session/status'), mock.call('GET', '/question')]
+                    self.assertEqual(request.call_args_list, reads * (len(samples) // 2))
                 api.cancellation_shutdown_idle.assert_called_once_with('s', deadline=mock.ANY)
                 stopped.assert_not_called()
                 self.assertEqual(live.read(self.directory)['server_lifecycle'], 'running')
@@ -378,15 +381,15 @@ class LiveLatchShutdownTests(unittest.TestCase):
 
     def test_shutdown_question_recheck_requires_final_idle_and_budget(self):
         child = live.NativeClient('http://127.0.0.1:1', '', str(self.root))
-        for questions, status, idle in (([], {}, True),
-                                        ([{'sessionID': 'other', 'id': 'q'}], {}, True),
-                                        ([], {'s': {'type': 'busy'}}, False)):
-            with self.subTest(questions=questions, status=status):
-                with mock.patch.object(child, 'request', side_effect=[{}, questions, status]) as request:
+        reads = [mock.call('GET', '/session/status'), mock.call('GET', '/question')] * 2
+        unrelated = [{'sessionID': 'other', 'id': 'q'}]
+        for samples, idle in (([{}, [], {}, []], True),
+                              ([{}, unrelated, {}, unrelated], True),
+                              ([{}, [], {'s': {'type': 'busy'}}], False)):
+            with self.subTest(samples=samples):
+                with mock.patch.object(child, 'request', side_effect=samples) as request:
                     self.assertIs(child._cancellation_shutdown_idle('s'), idle)
-                self.assertEqual(request.call_args_list, [mock.call('GET', '/session/status'),
-                                                         mock.call('GET', '/question'),
-                                                         mock.call('GET', '/session/status')])
+                self.assertEqual(request.call_args_list, reads[:len(samples)])
         with mock.patch.object(child, '_cancellation_observation', return_value={'result': True}) as bounded:
             self.assertIs(child.cancellation_shutdown_idle('s', deadline=123.0), True)
         bounded.assert_called_once_with('shutdown_idle', 's', deadline=123.0)
@@ -458,8 +461,10 @@ class LiveLatchShutdownTests(unittest.TestCase):
                'native_server_pid': 13, 'native_server_start_ticks': '101', 'native_server_pgid': 13}
         replacement = {'owner_pid': 24, 'owner_start_ticks': '200', 'owner_pgid': 24,
                        'native_server_pid': 25, 'native_server_start_ticks': '201', 'native_server_pgid': 25}
-        for lifecycle, identity in (('starting', old), ('running', replacement), ('stopped', None)):
-            with self.subTest(lifecycle=lifecycle):
+        reused_pid = {**old, 'native_server_start_ticks': '202'}
+        for lifecycle, identity in (('starting', old), ('running', replacement), ('running', reused_pid),
+                                    ('stopped', None)):
+            with self.subTest(lifecycle=lifecycle, identity=identity):
                 live.update(self.directory, server_lifecycle='running', **old)
                 api = mock.Mock()
                 api.abort.return_value = False
@@ -747,7 +752,7 @@ class LiveLatchShutdownTests(unittest.TestCase):
                 'questions': [], 'execution_observed': False, 'current_user_request_observed': False,
                 'observed_boot_id': 'boot', 'observation_started_at_ns': 25, 'observed_at_ns': 40}
         outcomes = ('refused', 'lost response', 'sync failure', 'questions', 'different request',
-                    'prepared message present', 'absence unavailable', 'contradictory observation',
+                    'prepared message present', 'absence unavailable', 'different session',
                     'execution observed', 'replacement', 'legacy visible', 'legacy missing',
                     'overlapping activity', 'older activity')
         for index, outcome in enumerate(outcomes):
@@ -770,7 +775,7 @@ class LiveLatchShutdownTests(unittest.TestCase):
                 api.abort.return_value = False
                 overrides = {'questions': {'questions': ['pending']},
                              'different request': {'request_id': 'different'},
-                             'contradictory observation': {'current_user_request_observed': True},
+                             'different session': {'session_id': 'different'},
                              'legacy visible': {'current_user_request_observed': True},
                              'execution observed': {'execution_observed': True}}
                 activity = None
@@ -877,7 +882,7 @@ class LiveLatchShutdownTests(unittest.TestCase):
                         self.assertFalse(live.read(directory)['stop_requested'])
 
     def test_orphan_shutdown_rechecks_exact_backend_and_owner_under_receipt_lock(self):
-        for changed in ('native PID', 'owner PID', 'owner exit proof'):
+        for changed in ('native PID', 'native start ticks', 'owner PID', 'owner exit proof'):
             with self.subTest(changed=changed):
                 live.update(self.directory, server_lifecycle='running', owner_pid=12, owner_start_ticks='100',
                             owner_pgid=12, native_server_pid=13, native_server_start_ticks='101', native_server_pgid=13)
@@ -886,6 +891,8 @@ class LiveLatchShutdownTests(unittest.TestCase):
                 def snapshot(*args):
                     if changed == 'native PID':
                         live.update(self.directory, native_server_pid=42)
+                    elif changed == 'native start ticks':
+                        live.update(self.directory, native_server_start_ticks='202')
                     elif changed == 'owner PID':
                         live.update(self.directory, owner_pid=43)
                     return {'session_id': 's', 'request_id': 'm', 'status': 'incomplete', 'native_status': 'idle',

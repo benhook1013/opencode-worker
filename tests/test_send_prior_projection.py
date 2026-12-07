@@ -13,7 +13,7 @@ import worker
 
 class SendPriorProjectionTest(unittest.TestCase):
     def test_adoption_repairs_prior_turn_or_preserves_same_id_retry(self):
-        for fault in (None, 'text repair failed', 'directory sync failed', 'adoption failed'):
+        for fault in (None, 'text repair failed', 'directory sync failed', 'adoption failed', 'native became busy'):
             with self.subTest(fault=fault), tempfile.TemporaryDirectory() as path, ExitStack() as mocks:
                 root = Path(path)
                 directory = root / ('a' * 32)
@@ -45,6 +45,9 @@ class SendPriorProjectionTest(unittest.TestCase):
                 def stage(*args):
                     nonlocal stage_started
                     stage_started = True
+                    if fault == 'native became busy':
+                        api.snapshot.return_value = late
+                        return 'next', payload
                     if fault in ('directory sync failed', 'adoption failed'):
                         return 'next', payload
 
@@ -87,7 +90,12 @@ class SendPriorProjectionTest(unittest.TestCase):
                 mocks.enter_context(mock.patch.object(live, 'client', return_value=api))
                 worker.credit_save(False, None)
                 if fault is not None:
-                    if fault == 'adoption failed':
+                    if fault == 'native became busy':
+                        with self.assertRaisesRegex(ValueError, 'Prior request is still active'):
+                            live.send(directory, task, 'key')
+                        self.assertEqual(api.snapshot.call_args_list, [mock.call('s', 'old'), mock.call('s', 'old')])
+                        api.snapshot.return_value = prior
+                    elif fault == 'adoption failed':
                         with (mock.patch.object(live, 'atomic', side_effect=fail_adoption),
                               self.assertRaisesRegex(OSError, 'follow-up adoption failed before replacement')):
                             live.send(directory, task, 'key')

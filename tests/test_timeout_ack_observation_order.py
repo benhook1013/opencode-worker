@@ -104,17 +104,44 @@ class TimeoutAckObservationOrder(unittest.TestCase):
         self.assertIsNone(latest['pending_timeout_cancellation'])
         self.assertEqual(latest['request_cancellation'], self.timeout)
 
-    def test_unconfirmed_dispatch_keeps_its_result_and_provisional_ack(self):
+    def test_newer_activity_is_retained_with_ack_but_never_replaces_a_settled_result(self):
+        old = self.observation('running', 'busy', 10, 20)
         active = self.observation('running', 'busy', 30, 45)
-        idle = self.observation('interrupted', 'idle', 10, 50)
-        live.update(self.directory, current_result=idle, pending_dispatch=self.turn.name)
+        live.update(self.directory, current_result=old)
         self.retry(active)
-        meta = live.read(self.directory)
-        self.assertEqual(meta['pending_dispatch'], self.turn.name)
-        self.assertEqual(meta['current_result'], idle)
-        self.assertEqual(meta['pending_timeout_cancellation'], self.timeout)
-        self.assertIsNone(meta.get('request_cancellation'))
-        self.assertFalse((self.turn / 'status.json').exists())
+        self.assert_active_pending(active)
+
+        complete = self.observation('complete', 'idle', 21, 25)
+        live.update(self.directory, current_result=complete, pending_timeout_cancellation=None)
+        with live.locked(self.directory / 'metadata.lock'):
+            meta = live.read(self.directory)
+            meta['pending_timeout_cancellation'] = self.timeout
+            live.commit_retained_timeout(self.directory, meta, active_observation=active)
+        latest = live.read(self.directory)
+        self.assertEqual(latest['current_result'], complete)
+        self.assertIsNone(latest['pending_timeout_cancellation'])
+
+    def test_unconfirmed_dispatch_retains_activity_without_confirming_or_settling_ack(self):
+        active = self.observation('running', 'busy', 30, 45)
+        queued = self.observation('queued', 'idle', 10, 20)
+        pending = {'request_id': 'm', 'dispatch_status': 'pending'}
+        receipt = self.turn / 'receipt.json'
+        live.atomic(receipt, pending)
+        live.update(self.directory, current_result=queued, pending_dispatch=self.turn.name)
+        self.retry(active)
+        self.assert_active_pending(active)
+        self.assertEqual(live.read(self.directory)['pending_dispatch'], self.turn.name)
+        self.assertEqual(json.loads(receipt.read_text()), pending)
+
+        # A distinct later observation can confirm and settle this exact request.
+        later_idle = {**self.observation('interrupted', 'idle', 51, 60),
+                      'execution_observed': True}
+        self.assertTrue(live.remember(self.directory, later_idle))
+        latest = live.read(self.directory)
+        self.assertIsNone(latest['pending_dispatch'])
+        self.assertIsNone(latest['pending_timeout_cancellation'])
+        self.assertEqual(latest['request_cancellation'], self.timeout)
+        self.assertEqual(json.loads(receipt.read_text())['dispatch_confirmation'], 'native_execution')
 
     def test_current_boot_idle_can_settle_previous_boot_activity(self):
         active = self.observation('running', 'busy', 100, 130)
