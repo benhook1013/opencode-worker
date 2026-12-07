@@ -305,6 +305,17 @@ def timeout_active_conflicts_with_interruption(active, idle, meta):
     return overlapping_observations(active, idle) or not older_observation(idle, active)
 
 
+def active_after_busy_timeout(active, retained, meta):
+    # A busy interruption is not an idle receipt. Keep newer exact activity
+    # visible without attributing the pending ACK to the request yet.
+    return (active is not None
+            and ((active.get('status') == 'needs_input' and active.get('questions'))
+                 or (active.get('status') == 'running' and active.get('native_status') in {'busy', 'retry'}))
+            and has_pending_timeout_receipt(meta) and unsettled_interruption(retained, meta)
+            and retained.get('native_status') in {'busy', 'retry'}
+            and newer_retained_observation(active, retained, meta))
+
+
 def commit_retained_timeout(directory, meta, *, discard_pending=False, report_projection_failure=False,
                             active_observation=None):
     # Caller holds metadata.lock. The retained text has already been written.
@@ -323,7 +334,8 @@ def commit_retained_timeout(directory, meta, *, discard_pending=False, report_pr
                             and retained.get('observed_at_ns') is None)
                            or older_observation(active_observation or {}, retained)))
     pending_ack = not discard_pending and has_pending_timeout_receipt(meta)
-    ordered_active = pending_ack and exact_active and (not retained or older_retained)
+    ordered_active = pending_ack and exact_active and (
+        not retained or older_retained or active_after_busy_timeout(active_observation, retained, meta))
     if ordered_active or (conflict and (not meta.get('pending_dispatch') or (pending_ack and exact_active))):
         # Persist active evidence atomically with the ACK, before projections.
         # This records activity, not acceptance: only the dispatch-confirmation
@@ -1083,15 +1095,9 @@ def remember(directory, result, *, report_projection_failure=False, timeout_retr
         pending_question = result.get('status') == 'needs_input' and result.get('questions')
         resumed = (result.get('native_status') == 'busy' or result.get('status') == 'running'
                    or (prior.get('incomplete_reason') == 'dispatched_without_execution' and result.get('execution_observed')))
-        # An unsettled busy interruption is not an idle receipt. A newer exact
-        # question must remain visible while that request's timeout ACK is pending.
-        question_after_busy_timeout = (
-            pending_question and has_pending_timeout_receipt(meta) and unsettled_interruption(prior, meta)
-            and prior.get('native_status') in {'busy', 'retry'}
-            and newer_retained_observation(result, prior, meta))
         if (prior.get('status') in TERMINAL and result.get('status') not in TERMINAL
                 and not (provisional and (pending_question or resumed))
-                and not question_after_busy_timeout):
+                and not active_after_busy_timeout(result, prior, meta)):
             if provisional:
                 # Keep the terminal receipt, but replace/invalidate stability evidence
                 # when a newer native observation shows changed output or activity.
@@ -1726,7 +1732,12 @@ def status(directory):
             if meta.get('pending_dispatch') or not (definitive_result(result) or provisional_idle_result(result)):
                 remember(directory, result, report_projection_failure=definitive_result(result))
             elif result.get('error'):
-                latch_request_error(directory, result['error'], result['request_id'])
+                try:
+                    latch_request_error(directory, result['error'], result['request_id'])
+                except (OSError, ValueError) as error:
+                    if meta.get('server_lifecycle') != 'stopped' or not definitive_result(result):
+                        raise
+                    report_stop_receipt_failure('update the shared credit guard for the retained stopped result', error)
         if result.get('status') not in TERMINAL:
             result = {**result, 'status': 'failed', 'native_status': 'unknown',
                 'failure_reason': 'backend_stopped_without_terminal_receipt',
@@ -1772,14 +1783,16 @@ def wait_result_control(directory, deadline):
             stack.enter_context(locked(directory / 'control.lock'))
         else:
             while True:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    yield False
-                    return
+                # Even at expiry, read an already settled receipt if the
+                # lock is free, without beginning another wait.
                 try:
                     stack.enter_context(locked(directory / 'control.lock', blocking=False))
                     break
                 except BlockingIOError:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        yield False
+                        return
                     time.sleep(min(0.05, remaining))
         yield True
 
@@ -1792,8 +1805,12 @@ def wait_result(directory, result, request_id, *, receipt_deadline=None):
         receipt_deadline = time.monotonic() + WAIT_TIMEOUT_RECEIPT_SECONDS
     with wait_result_control(directory, receipt_deadline) as acquired:
         if not acquired:
-            # Without the control lock, don't attribute a cancellation or
-            # adopt another cursor from an unqualified metadata read.
+            # The atomic cursor can prove this wait was superseded. Only
+            # a locked observation may qualify a newly retained timeout cause.
+            latest = read(directory)
+            if latest.get('current_request_id') != request_id:
+                return {**superseded_wait_result(request_id, latest), 'run_id': directory.name,
+                        'pricing_warning': latest.get('pricing_warning')}
             unresolved = {} if result.get('reason') == 'timeout' else {'timeout_attribution_unresolved': True}
             return {**result, **unresolved, 'run_id': directory.name,
                     'pricing_warning': result.get('pricing_warning')}
@@ -1820,6 +1837,11 @@ def wait_result(directory, result, request_id, *, receipt_deadline=None):
                 result = retained
         await_receipt = (meta.get('current_request_id') == request_id and unsettled_interruption(result, meta)
                          and (has_pending_timeout_receipt(meta) or timeout_receipt_occupied(directory)))
+        if await_receipt and receipt_deadline is not None and time.monotonic() >= receipt_deadline:
+            # The final nonblocking lock attempt already ran. Do not poll or
+            # acquire the lock again just to repeat this retained observation.
+            result = {**result, 'timeout_attribution_unresolved': True}
+            await_receipt = False
     if await_receipt:
         result, meta = await_timeout_receipt(directory, result, meta, deadline=receipt_deadline)
     elif meta.get('current_request_id') != request_id:
@@ -1853,8 +1875,11 @@ def await_timeout_receipt(directory, result, saved, *, deadline=None):
     if deadline is None:
         deadline = time.monotonic() + WAIT_TIMEOUT_RECEIPT_SECONDS
     saw_pending = has_pending_timeout_receipt(saved)
-    while (remaining := deadline - time.monotonic()) > 0:
-        time.sleep(min(0.05, remaining))
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            time.sleep(min(0.05, remaining))
+        expired = time.monotonic() >= deadline
         try:
             with locked(directory / 'control.lock', blocking=False):
                 latest = read(directory)
@@ -1863,12 +1888,16 @@ def await_timeout_receipt(directory, result, saved, *, deadline=None):
                 result = newer_receipt_grace_result(result, latest) or result
                 pending = has_pending_timeout_receipt(latest)
                 saw_pending = saw_pending or pending
-                if not unsettled_interruption(result, latest) or not (pending or timeout_receipt_occupied(directory)):
+                if expired or not unsettled_interruption(result, latest) or not (pending or timeout_receipt_occupied(directory)):
                     break
         except BlockingIOError:
-            continue
-    else:
-        latest = read(directory)
+            if expired:
+                latest = read(directory)
+                if any(latest.get(key) != saved.get(key) for key in cursor):
+                    return superseded_wait_result(result['request_id'], latest), latest
+                # An unlocked snapshot can prove supersession, not a cause for
+                # the original request. Leave attribution to a later read.
+                return {**result, 'timeout_attribution_unresolved': True}, saved
     if any(latest.get(key) != saved.get(key) for key in cursor):
         return superseded_wait_result(result['request_id'], latest), latest
     result = newer_receipt_grace_result(result, latest) or result

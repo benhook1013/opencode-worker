@@ -45,6 +45,8 @@ class BoundedCancellationHistoryTests(TestCase):
             pending += 1
             if pending > 5:
                 raise TimeoutError('modeled cancellation budget exhausted before redundant second walk')
+            initial = '/session/session/message?limit=100'
+            self.assertEqual(path, initial if pending == 1 else f'{initial}&before={pending - 1}')
             trace.append('history')
             # Find the owned request only on the fifth page.
             page = [interrupted] if pending == 1 else [request] if pending == 5 else []

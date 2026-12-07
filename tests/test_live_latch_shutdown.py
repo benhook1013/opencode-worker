@@ -276,6 +276,20 @@ class LiveLatchShutdownTests(unittest.TestCase):
         stopped.assert_called_once()
         self.assertIn('update the shared credit guard after retaining the final result', errors.getvalue())
         self.assertFalse(live.read(self.directory).get('credit_latched_errors'))
+        for action in ('status', 'result'):
+            with (self.subTest(action=action), contextlib.redirect_stdout(io.StringIO()) as output,
+                  contextlib.redirect_stderr(io.StringIO()) as warning):
+                self.assertEqual(live.main([action, self.directory.name]), 0)
+                if action == 'status':
+                    status = json.loads(output.getvalue())
+                    self.assertEqual(status['status'], 'failed')
+                    self.assertEqual(status['error'], result['error'])
+                    self.assertEqual(status['text'], result['text'])
+                else:
+                    self.assertEqual(output.getvalue().strip(), result['text'])
+                self.assertIn('update the shared credit guard for the retained stopped result', warning.getvalue())
+                with self.assertRaisesRegex(ValueError, 'API dispatch refused'):
+                    worker.credit_preflight()
 
     def test_shutdown_exit_budget_starts_after_the_signal(self):
         result = {'request_id': 'm', 'status': 'interrupted', 'native_status': 'idle'}

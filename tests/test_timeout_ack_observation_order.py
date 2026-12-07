@@ -345,6 +345,27 @@ class TimeoutAckObservationOrder(unittest.TestCase):
                 self.assertTrue(live.remember(self.directory, settled))
                 self.assertEqual(live.read(self.directory)['request_cancellation'], self.timeout)
 
+    def test_pending_ack_retains_newer_exact_running_after_busy_interruption(self):
+        initial = self.observation('interrupted', 'busy', 10, 20)
+        active = self.observation('running', 'retry', 30, 40)
+        overlap = self.observation('interrupted', 'idle', 35, 42)
+        settled = self.observation('interrupted', 'idle', 43, 50)
+        for method in (live.remember, None):
+            with self.subTest(path='remember' if method else 'ack_commit'):
+                live.update(self.directory, current_result=initial,
+                            pending_timeout_cancellation=self.timeout, request_cancellation=None)
+                if method:
+                    self.assertTrue(method(self.directory, active))
+                else:
+                    self.retry(active)
+                self.assert_active_pending(active)
+                self.assertFalse(live.remember(self.directory, overlap))
+                self.assert_active_pending(active)
+                self.assertTrue(live.remember(self.directory, settled))
+                latest = live.read(self.directory)
+                self.assertIsNone(latest['pending_timeout_cancellation'])
+                self.assertEqual(latest['request_cancellation'], self.timeout)
+
     def test_question_before_deadline_abort_protects_receipt_without_dispatch_proof(self):
         question = {**self.observation('needs_input', 'idle', 30, 45),
                     'questions': [{'id': 'pending'}], 'execution_observed': True}

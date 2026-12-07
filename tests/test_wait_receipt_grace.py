@@ -42,6 +42,89 @@ class WaitReceiptGrace(unittest.TestCase):
                 self.assertTrue(result['timeout_attribution_unresolved'])
                 self.assertNotIn('reason', result)
 
+    def test_expired_grace_reconciles_receipt_already_saved_before_lock_attempt(self):
+        running = {'session_id': 's', 'request_id': 'm', 'status': 'running', 'native_status': 'busy'}
+        interrupted = {**running, 'status': 'interrupted', 'native_status': 'idle', 'text': 'partial'}
+        with tempfile.TemporaryDirectory() as root:
+            directory = Path(root)
+            (directory / 'turn-one').mkdir()
+            live.atomic(directory / 'metadata.json', {
+                'session_id': 's', 'current_request_id': 'm', 'latest_turn': 'turn-one',
+                'current_result': running,
+            })
+            api = mock.Mock()
+            api.wait.return_value = interrupted
+            elapsed = 0
+            remember = live.remember
+
+            def slow_remember(directory, result):
+                nonlocal elapsed
+                elapsed += live.WAIT_TIMEOUT_RECEIPT_SECONDS + 0.1
+                live.update(directory, pending_timeout_cancellation={'request_id': 'm', 'timeout_seconds': 17})
+                return remember(directory, result)
+
+            with (mock.patch.object(live, 'status', return_value=running),
+                  mock.patch.object(live, 'client', return_value=api),
+                  mock.patch.object(live, 'remember', side_effect=slow_remember),
+                  mock.patch.object(live.time, 'monotonic', side_effect=lambda: elapsed),
+                  mock.patch.object(live.time, 'sleep') as sleep):
+                result = live.wait_once(directory, 'm')
+            sleep.assert_not_called()
+            self.assertEqual(result['status'], 'interrupted')
+            self.assertEqual(result['reason'], 'timeout')
+            self.assertEqual(result['timeout_seconds'], 17)
+            self.assertEqual(result['text'], 'partial')
+            self.assertNotIn('timeout_attribution_unresolved', result)
+
+    def test_busy_grace_fallback_reports_only_atomic_supersession(self):
+        interrupted = {'session_id': 's', 'request_id': 'm', 'status': 'interrupted',
+                       'native_status': 'idle', 'text': 'partial'}
+        for polling in (False, True):
+            for next_request in ('m', 'next'):
+                with (self.subTest(polling=polling, next_request=next_request),
+                      tempfile.TemporaryDirectory() as root, live.ExitStack() as owner):
+                    directory = Path(root)
+                    live.atomic(directory / 'metadata.json', {
+                        'session_id': 's', 'current_request_id': 'm', 'latest_turn': 'turn-one',
+                        'current_result': interrupted,
+                        'pending_timeout_cancellation': {'request_id': 'm', 'timeout_seconds': 17},
+                    })
+                    elapsed = 0
+
+                    def adopt_and_hold():
+                        owner.enter_context(live.locked(directory / 'control.lock'))
+                        live.update(directory, current_request_id=next_request,
+                                    latest_turn='turn-one' if next_request == 'm' else 'turn-next',
+                                    current_result=interrupted if next_request == 'm' else None,
+                                    pending_timeout_cancellation=None,
+                                    request_cancellation={'request_id': 'm', 'timeout_seconds': 17}
+                                    if next_request == 'm' else None)
+
+                    def owner_step(seconds):
+                        nonlocal elapsed
+                        if polling and elapsed == 0:
+                            adopt_and_hold()
+                        elapsed += seconds
+
+                    if not polling:
+                        adopt_and_hold()
+                    with (mock.patch.object(live.time, 'monotonic', side_effect=lambda: elapsed),
+                          mock.patch.object(live.time, 'sleep', side_effect=owner_step)):
+                        result = live.wait_result(directory, interrupted, 'm')
+                    self.assertEqual(elapsed, live.WAIT_TIMEOUT_RECEIPT_SECONDS)
+                    self.assertEqual(result['request_id'], 'm')
+                    self.assertNotIn('reason', result)
+                    self.assertNotIn('timeout_seconds', result)
+                    if next_request == 'm':
+                        self.assertEqual(result['status'], 'interrupted')
+                        self.assertTrue(result['timeout_attribution_unresolved'])
+                        self.assertEqual(result['text'], 'partial')
+                    else:
+                        self.assertEqual(result['status'], 'superseded')
+                        self.assertEqual(result['next_request_id'], next_request)
+                        self.assertNotIn('timeout_attribution_unresolved', result)
+                        self.assertNotIn('text', result)
+
     def test_newer_exact_running_during_receipt_grace_resumes_wait(self):
         interrupted = {'session_id': 's', 'request_id': 'm', 'status': 'interrupted',
                        'native_status': 'idle', 'observed_boot_id': 'boot',
