@@ -19,7 +19,7 @@ import uuid
 from urllib.error import URLError
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import worker as batch
-from native_transport import NativeClient, REQUEST_MARKER, boot_id, live_settings, snapshot_due
+from native_transport import NativeClient, REQUEST_MARKER, boot_id, live_settings, local_observer_id, snapshot_due
 
 ROOT = Path(__file__).resolve().parent
 SHELL_PLUGIN = ROOT / 'command_environment.js'
@@ -30,7 +30,7 @@ SHUTDOWN_EXIT_SECONDS = 10
 TIMEOUT_RECEIPT_LOCK = 'timeout-receipt.lock'
 WAIT_TIMEOUT_RECEIPT_SECONDS = 2
 OBSERVATION_FIELDS = {'observation_started_at_ns', 'observed_at_ns', 'observed_boot_id',
-                      'current_user_request_observed', 'idle_unfinished_evidence'}
+                      'observed_local_issuer', 'current_user_request_observed', 'idle_unfinished_evidence'}
 CONTROL_OVERRIDE_FIELDS = ('max_steps', 'max_output_tokens', 'context_window', 'model_output_limit', 'timeout', 'long_context')
 
 
@@ -282,14 +282,18 @@ def write_status_projection(turn, result, *, required=False, report_failure=Fals
         # Metadata is authoritative; a later status read can repair this projection.
 
 
+def timeout_active_observation(result):
+    status = result.get('status')
+    return ((status == 'needs_input' and bool(result.get('questions')))
+            or (status in {'running', 'interrupted', 'failed'} and result.get('native_status') in {'busy', 'retry'}))
+
+
 def timeout_active_conflicts_with_interruption(active, idle, meta):
     request, session = meta.get('current_request_id'), meta.get('session_id')
     if (not active or not request or not session
             or active.get('request_id') != request or idle.get('request_id') != request
             or active.get('session_id', session) != session or idle.get('session_id', session) != session
-            or not ((active.get('status') == 'needs_input' and active.get('questions'))
-                    or (active.get('status') in {'running', 'interrupted', 'failed'}
-                        and active.get('native_status') in {'busy', 'retry'}))
+            or not timeout_active_observation(active)
             or idle.get('status') != 'interrupted' or not settled_deadline_result(idle)):
         return False
     # The finishing stamp is taken after the status read. Only a disjoint,
@@ -302,6 +306,17 @@ def timeout_active_conflicts_with_interruption(active, idle, meta):
         return active['status'] != 'running'
     if active_boot and idle_boot and active_boot != idle_boot:
         return idle_boot != boot_id()  # A fresh idle result can settle evidence from a previous boot.
+    # Unlike boot UUIDs, the fallback is never authority across processes.
+    # An old unbound observation still fences timeout attribution.
+    issuer = local_observer_id()
+    if (not active_boot and not idle_boot and issuer
+            and active.get('observed_local_issuer') == idle.get('observed_local_issuer') == issuer
+            and active.get('session_id') == idle.get('session_id') == session):
+        stamps = (active.get('observation_started_at_ns'), active.get('observed_at_ns'),
+                  idle.get('observation_started_at_ns'), idle.get('observed_at_ns'))
+        if all(type(stamp) is int and stamp >= 0 for stamp in stamps):
+            active_start, active_end, idle_start, idle_end = stamps
+            return not (active_start <= active_end < idle_start <= idle_end)
     return overlapping_observations(active, idle) or not older_observation(idle, active)
 
 
@@ -325,9 +340,7 @@ def commit_retained_timeout(directory, meta, *, discard_pending=False, report_pr
     exact_active = (active_observation and session and request
                     and active_observation.get('session_id') == session
                     and active_observation.get('request_id') == request
-                    and ((active_observation.get('status') == 'needs_input' and active_observation.get('questions'))
-                         or (active_observation.get('status') in {'running', 'interrupted'}
-                             and active_observation.get('native_status') in {'busy', 'retry'})))
+                    and timeout_active_observation(active_observation))
     older_retained = (retained.get('request_id') == request and retained.get('session_id', session) == session
                       and not definitive_result(retained)
                       and ((retained.get('status') == 'queued' and not retained.get('observed_boot_id')
@@ -1106,6 +1119,9 @@ def remember(directory, result, *, report_projection_failure=False, timeout_retr
                 if result.get('idle_unfinished_evidence'):
                     prior['idle_unfinished_evidence'] = result['idle_unfinished_evidence']
                 prior.pop('observation_started_at_ns', None)
+                # A retained terminal projection is not a fresh exact
+                # observation by the issuer of these replacement timestamps.
+                prior.pop('observed_local_issuer', None)
                 for field in ('observation_started_at_ns', 'observed_at_ns', 'observed_boot_id'):
                     if field in result:
                         prior[field] = result[field]
@@ -1805,12 +1821,15 @@ def wait_result(directory, result, request_id, *, receipt_deadline=None):
         receipt_deadline = time.monotonic() + WAIT_TIMEOUT_RECEIPT_SECONDS
     with wait_result_control(directory, receipt_deadline) as acquired:
         if not acquired:
-            # The atomic cursor can prove this wait was superseded. Only
-            # a locked observation may qualify a newly retained timeout cause.
+            # An atomic snapshot can prove supersession or a newer exact
+            # question, but only a locked read can qualify a new timeout cause.
             latest = read(directory)
             if latest.get('current_request_id') != request_id:
                 return {**superseded_wait_result(request_id, latest), 'run_id': directory.name,
                         'pricing_warning': latest.get('pricing_warning')}
+            question = newer_wait_question(result, latest)
+            if question is not None:
+                return {**question, 'run_id': directory.name, 'pricing_warning': latest.get('pricing_warning')}
             unresolved = {} if result.get('reason') == 'timeout' else {'timeout_attribution_unresolved': True}
             return {**result, **unresolved, 'run_id': directory.name,
                     'pricing_warning': result.get('pricing_warning')}
@@ -1895,8 +1914,10 @@ def await_timeout_receipt(directory, result, saved, *, deadline=None):
                 latest = read(directory)
                 if any(latest.get(key) != saved.get(key) for key in cursor):
                     return superseded_wait_result(result['request_id'], latest), latest
-                # An unlocked snapshot can prove supersession, not a cause for
-                # the original request. Leave attribution to a later read.
+                question = newer_wait_question(result, latest)
+                if question is not None:
+                    return question, latest
+                # Leave timeout attribution to a later locked read.
                 return {**result, 'timeout_attribution_unresolved': True}, saved
     if any(latest.get(key) != saved.get(key) for key in cursor):
         return superseded_wait_result(result['request_id'], latest), latest
@@ -1913,6 +1934,16 @@ def retained_activity_supersedes_interruption(retained, observed, meta):
     # subject to the separate, bounded receipt-grace policy.
     return (not meta.get('pending_dispatch') and retained.get('status') in {'running', 'needs_input'}
             and timeout_active_conflicts_with_interruption(retained, observed, meta))
+
+
+def newer_wait_question(result, meta):
+    retained = meta.get('current_result') or {}
+    session = meta.get('session_id')
+    if (not meta.get('pending_dispatch') and session
+            and retained.get('session_id') == result.get('session_id') == session
+            and retained.get('status') == 'needs_input' and retained.get('questions')
+            and newer_retained_observation(retained, result, meta)):
+        return retained
 
 
 def newer_receipt_grace_result(result, meta):

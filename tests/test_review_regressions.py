@@ -2390,8 +2390,9 @@ class ReviewRegressions(unittest.TestCase):
                         live.main(['shutdown', self.directory.name])
                     self.assertEqual(server.posts, ['/session/s/abort'])
                     if fail_recheck:
-                        paths = ['/session/status', '/session/s/message', '/session/status',
-                                 '/question', '/session/status']
+                        # The bounded snapshot starts with questions/state; a
+                        # trickling first state read aborts before history.
+                        paths = ['/session/status', '/question', '/session/status', '/session/status']
                         self.assertEqual(server.reads[:len(paths)], [(path, api.authorization) for path in paths])
                     else:
                         self.assertEqual(server.reads[0], ('/session/status', api.authorization))

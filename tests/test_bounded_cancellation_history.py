@@ -9,11 +9,11 @@ from native_transport import NativeClient
 
 
 class BoundedCancellationHistoryTests(TestCase):
-    def observe(self, final_status='idle', final_questions=()):
+    def observe(self, final_status='idle', final_questions=(), *, initial_status='idle'):
         api = NativeClient('http://127.0.0.1:11995', 'unused', '.')
         trace = []
         pending = 0
-        statuses = iter(('idle', final_status))
+        statuses = iter((initial_status, final_status))
         question_samples = iter(([], list(final_questions)))
         request = {'info': {'id': 'request', 'role': 'user', 'time': {'created': 1}}, 'parts': []}
         interrupted = {
@@ -24,10 +24,6 @@ class BoundedCancellationHistoryTests(TestCase):
 
         def native(method, path):
             self.assertEqual(method, 'GET')
-            if path == '/session/session/message?limit=1':
-                trace.append('probe')
-                # This provisional head must not be used as authoritative history.
-                return [request]
             if path == '/session/status':
                 status = next(statuses)
                 trace.append(status)
@@ -58,7 +54,7 @@ class BoundedCancellationHistoryTests(TestCase):
               patch.object(api, 'questions', side_effect=questions),
               patch.object(api, 'open', side_effect=open_history)):
             result = api.snapshot('session', 'request', bounded_cancellation=True)
-        expected = ['probe', 'questions', 'idle', *(['history'] * 5), 'questions', final_status]
+        expected = ['questions', initial_status, *(['history'] * 5), 'questions', final_status]
         self.assertEqual(trace, expected)
         return result
 
@@ -78,6 +74,13 @@ class BoundedCancellationHistoryTests(TestCase):
         result = self.observe(final_status='busy')
         self.assertEqual(result['native_status'], 'busy')
         self.assertEqual(result['status'], 'interrupted')
+
+    def test_busy_snapshot_uses_one_full_request_suffix_without_a_probe(self):
+        result = self.observe(initial_status='busy', final_status='busy')
+        self.assertEqual(result['request_id'], 'request')
+        self.assertEqual(result['native_status'], 'busy')
+        self.assertEqual(result['status'], 'interrupted')
+        self.assertTrue(result['execution_observed'])
 
     def test_isolated_observation_enforces_cap_and_discards_idle_evidence_on_timeout(self):
         api = NativeClient('http://127.0.0.1:11995', 'unused', '.')

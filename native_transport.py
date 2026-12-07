@@ -3,6 +3,7 @@ import base64
 import hashlib
 import http.client
 import json
+import os
 from pathlib import Path
 import secrets
 import socket
@@ -17,6 +18,10 @@ DISPATCH_GRACE_SECONDS = 10
 CANCELLATION_SNAPSHOT_SECONDS = 1
 REQUEST_MARKER = 'opencode_worker_request_id'
 ID_ALPHABET = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz'
+# A fallback witness is valid only in the live process that minted it.
+# A fork inherits this value but is not entitled to use it.
+_OBSERVER_PID = os.getpid()
+_OBSERVER_ID = secrets.token_hex(16)
 
 
 def boot_id():
@@ -25,6 +30,10 @@ def boot_id():
         return Path('/proc/sys/kernel/random/boot_id').read_text().strip() or None
     except (OSError, UnicodeError):
         return None
+
+
+def local_observer_id():
+    return _OBSERVER_ID if os.getpid() == _OBSERVER_PID else None
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -210,6 +219,7 @@ class NativeClient:
 
     def cancellation_snapshot(self, session_id, message_id):
         key = (session_id, message_id)
+        started_at_ns = time.monotonic_ns()
         try:
             response = self._cancellation_observation('snapshot', session_id,
                 message_id=message_id, dispatch=self.dispatch_context.get(key), idle=self.idle_unfinished.get(key))
@@ -217,6 +227,14 @@ class NativeClient:
             self._invalidate_request_idle_evidence(key)
             raise
         result = response['result']
+        # Never trust the subprocess's fallback witness. The caller brackets
+        # a fresh exact observation using its own, conservatively wider interval.
+        result.pop('observed_local_issuer', None)
+        if (result.get('session_id') == session_id and result.get('request_id') == message_id
+                and not result.get('observed_boot_id')
+                and (issuer := local_observer_id())):
+            result.update(observed_local_issuer=issuer, observation_started_at_ns=started_at_ns,
+                          observed_at_ns=time.monotonic_ns())
         if result['native_status'] != 'idle' or result['questions']:
             self._invalidate_request_idle_evidence(key)
         else:
@@ -377,15 +395,12 @@ class NativeClient:
 
     def _snapshot_inputs(self, session_id, message_id, bounded_cancellation):
         if bounded_cancellation:
-            # The first history read in an idle snapshot is discarded. Probe
-            # only the latest page before that first idle sample, so the
-            # bounded child can spend its budget on one authoritative walk.
-            session_path = '/session/' + urllib.parse.quote(session_id, safe='')
-            self.request('GET', session_path + '/message?limit=1')
+            # Spend the bounded budget on state checks and authoritative
+            # history. A preliminary latest-page read supplies no evidence.
             _, native = self._snapshot_state(session_id, message_id)
             if native == 'idle':
-                # Never infer sameness from the probe. Read the full request
-                # suffix after idle and verify state/questions again.
+                # Read the request suffix after idle and verify state and
+                # questions again before using it.
                 messages = self.messages_since(session_id, message_id)
                 questions, native = self._snapshot_state(session_id, message_id)
                 return messages, questions, native
@@ -408,6 +423,8 @@ class NativeClient:
                   'native_status': native, 'text': '', 'questions': questions,
                   'observation_started_at_ns': started_at_ns, 'observed_at_ns': observed_at_ns, 'observed_boot_id': boot_id(),
                   'execution_observed': bool(candidates)}
+        if not result['observed_boot_id'] and (issuer := local_observer_id()):
+            result['observed_local_issuer'] = issuer
         newest_user = next((message['info']['id'] for message in reversed(ordered)
                             if message['info'].get('role') == 'user'), None)
         if newest_user is not None and newest_user == message_id:

@@ -174,6 +174,22 @@ class TimeoutAckObservationOrder(unittest.TestCase):
                 self.assertTrue(live.remember(self.directory, settled))
                 self.assertEqual(live.read(self.directory)['request_cancellation'], self.timeout)
 
+    def test_ack_retry_retains_exact_active_failure_until_idle_is_proven(self):
+        for native in ('busy', 'retry'):
+            with self.subTest(native=native):
+                active = self.observation('failed', native, 30, 45)
+                queued = {'session_id': 's', 'request_id': 'm', 'status': 'queued', 'text': ''}
+                live.update(self.directory, current_result=queued, pending_timeout_cancellation=None,
+                            request_cancellation=None)
+                self.retry(active)
+                self.assert_active_pending(active)
+
+                settled = self.observation('interrupted', 'idle', 51, 60)
+                self.assertTrue(live.remember(self.directory, settled))
+                latest = live.read(self.directory)
+                self.assertIsNone(latest['pending_timeout_cancellation'])
+                self.assertEqual(latest['request_cancellation'], self.timeout)
+
     def test_pre_abort_snapshot_activity_invalidates_a_concurrent_stale_idle_receipt(self):
         idle = self.observation('interrupted', 'idle', 10, 20)
         active = self.observation('running', 'busy', 30, 40)

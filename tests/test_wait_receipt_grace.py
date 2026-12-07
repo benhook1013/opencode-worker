@@ -125,6 +125,55 @@ class WaitReceiptGrace(unittest.TestCase):
                         self.assertNotIn('timeout_attribution_unresolved', result)
                         self.assertNotIn('text', result)
 
+    def test_busy_grace_returns_newer_exact_question_at_deadline(self):
+        interrupted = {'session_id': 's', 'request_id': 'm', 'status': 'interrupted',
+                       'native_status': 'busy', 'observed_boot_id': 'boot',
+                       'observed_at_ns': 10, 'text': 'partial'}
+        question = {**interrupted, 'status': 'needs_input', 'observed_at_ns': 20,
+                    'questions': [{'id': 'pending'}]}
+        for polling in (False, True):
+            with (self.subTest(polling=polling), tempfile.TemporaryDirectory() as root,
+                  live.ExitStack() as owner):
+                directory = Path(root) / ('a' * 32)
+                directory.mkdir(mode=0o700)
+                live.atomic(directory / 'metadata.json', {
+                    'session_id': 's', 'current_request_id': 'm', 'latest_turn': 'turn-one',
+                    'current_result': interrupted,
+                    'pending_timeout_cancellation': {'request_id': 'm', 'timeout_seconds': 2},
+                })
+                elapsed = 0
+
+                def during_grace(seconds):
+                    nonlocal elapsed
+                    if polling and elapsed == 0:
+                        owner.enter_context(live.locked(directory / 'control.lock'))
+                    elapsed += seconds
+                    if elapsed == live.WAIT_TIMEOUT_RECEIPT_SECONDS:
+                        live.update(directory, current_result=question)
+
+                def observe_interruption(_directory):
+                    if not polling:
+                        # The lock becomes busy once wait has its initial cursor.
+                        owner.enter_context(live.locked(directory / 'control.lock'))
+                    return interrupted
+
+                output = io.StringIO()
+                with (mock.patch.object(live.batch, 'STATE', Path(root)),
+                      mock.patch.object(live, 'status', side_effect=observe_interruption),
+                      mock.patch.object(live, 'client') as client,
+                      mock.patch.object(live.time, 'monotonic', side_effect=lambda: elapsed),
+                      mock.patch.object(live.time, 'sleep', side_effect=during_grace),
+                      redirect_stdout(output)):
+                    self.assertEqual(live.main(['wait', directory.name]), 3)
+                client.assert_not_called()
+                returned = json.loads(output.getvalue())
+                self.assertEqual(elapsed, live.WAIT_TIMEOUT_RECEIPT_SECONDS)
+                self.assertEqual(returned['status'], 'needs_input')
+                self.assertEqual(returned['request_id'], 'm')
+                self.assertEqual(returned['questions'], [{'id': 'pending'}])
+                self.assertNotIn('reason', returned)
+                self.assertNotIn('timeout_attribution_unresolved', returned)
+
     def test_newer_exact_running_during_receipt_grace_resumes_wait(self):
         interrupted = {'session_id': 's', 'request_id': 'm', 'status': 'interrupted',
                        'native_status': 'idle', 'observed_boot_id': 'boot',
