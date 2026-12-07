@@ -3,6 +3,7 @@ import importlib.util
 import http.client
 import argparse
 import contextlib
+import hashlib
 import io
 import json
 import multiprocessing
@@ -164,7 +165,15 @@ class NativeServerTests(unittest.TestCase):
         self.assertTrue(self.client.request('GET', '/global/health')['healthy'])
         config = self.client.request('GET', '/config')
         self.assertEqual(config['compaction']['reserved'], 800000)
-        first = self.send()
+        # Reserve the follow-up before the first request to exercise native
+        # creation order when the follow-up's ID sorts earlier.
+        with mock.patch.object(transport.time, 'time_ns', return_value=0):
+            second, payload = self.client.stage(
+                self.session, 'Explicit follow-up', 'openai/gpt-6-luna', 'high')
+        self.assertTrue(self.client.message_absent(self.session, second))
+        with mock.patch.object(transport.time, 'time_ns', return_value=1_000_000):
+            first = self.send()
+        self.assertLess(second, first)
         result = self.client.wait(self.session, first, timeout=15)
         self.assertEqual(result['status'], 'complete', result)
         self.assertEqual(result['text'], 'Fixture done')
@@ -173,9 +182,47 @@ class NativeServerTests(unittest.TestCase):
         self.assertEqual(sum(m['info']['id'] == first for m in messages), 1)
         staged = next(m for m in messages if m['info']['id'] == first)
         self.assertEqual([p['text'] for p in staged['parts'] if p.get('type') == 'text'], ['Fixture task'])
-        second = self.send('Explicit follow-up')
-        self.assertNotEqual(first, second)
-        self.assertEqual(self.client.wait(self.session, second, timeout=15)['status'], 'complete')
+        self.assertTrue(self.client.message_absent(self.session, second))
+        self.assertEqual(len(self.provider.requests), 1)
+        self.client.dispatch(self.session, second, payload)
+        result = self.client.wait(self.session, second, timeout=15)
+        self.assertEqual((result['request_id'], result['status']), (second, 'complete'), result)
+        self.assertFalse(self.client.message_absent(self.session, second))
+        messages = self.client.request('GET', f'/session/{self.session}/message')
+        self.assertEqual(sum(m['info']['id'] == second for m in messages), 1)
+        followup = next(m for m in messages if m['info']['id'] == second)
+        text_parts = [(p['id'], p['text'], p['metadata'][transport.REQUEST_MARKER])
+                      for p in followup['parts'] if p.get('type') == 'text']
+        self.assertEqual(text_parts, [(payload['parts'][0]['id'], 'Explicit follow-up', second)])
+        self.assertEqual(len(self.provider.requests), 2)
+
+    def test_native_message_absence_requires_known_session_and_authentication(self):
+        message, _ = self.client.stage(self.session, 'Fixture task', 'openai/gpt-6-luna', 'high')
+        with self.assertRaises(ConnectionError):
+            self.client.message_absent(self.session + 'missing', message)
+        unauthenticated = transport.NativeClient(self.client.url, 'wrong-fixture-password', self.project)
+        with self.assertRaises(ConnectionError):
+            unauthenticated.message_absent(self.session, message)
+
+    def test_native_unsent_snapshot_is_authenticated_and_retains_exact_presence(self):
+        message, payload = self.client.stage(self.session, 'Fixture task', 'openai/gpt-6-luna', 'high')
+        observed = self.client.cancellation_unsent_snapshot(self.session, message)
+        self.assertEqual((observed['session_id'], observed['request_id']), (self.session, message))
+        self.assertEqual((observed['status'], observed['native_status']), ('queued', 'idle'))
+        self.assertIs(observed['current_user_request_observed'], False)
+        self.assertIs(observed['execution_observed'], False)
+        self.assertEqual(observed['questions'], [])
+        with self.assertRaises(ConnectionError):
+            self.client.cancellation_unsent_snapshot(self.session + 'missing', message)
+        unauthenticated = transport.NativeClient(self.client.url, 'wrong-fixture-password', self.project)
+        with self.assertRaises(ConnectionError):
+            unauthenticated.cancellation_unsent_snapshot(self.session, message)
+        self.assertEqual(len(self.provider.requests), 0)
+        self.client.dispatch(self.session, message, payload)
+        self.assertEqual(self.client.wait(self.session, message, timeout=15)['status'], 'complete')
+        observed = self.client.cancellation_unsent_snapshot(self.session, message)
+        self.assertIs(observed['current_user_request_observed'], True)
+        self.assertIsNone(observed['execution_observed'])
 
     def test_native_delayed_provider_headers_and_output_survive_dispatch_grace(self):
         """Real pinned native execution remains live through >10s of provider silence, without clock mocks."""
@@ -352,9 +399,12 @@ class NativeServerTests(unittest.TestCase):
                     self.assertEqual(len(self.provider.requests), 0)
                 self.assertEqual(dispatch.call_count, 1)
                 messages = self.client.request('GET', f'/session/{self.session}/message')
-                self.assertEqual(sum(m['info']['id'] == message for m in messages), 1)
-                user = next(m for m in messages if m['info']['id'] == message)
-                self.assertEqual([p.get('text') for p in user['parts'] if p.get('type') == 'text'], [task.read_text()])
+                self.assertEqual(sum(m['info']['id'] == message for m in messages), int(accepted))
+                if accepted:
+                    user = next(m for m in messages if m['info']['id'] == message)
+                    self.assertEqual([p.get('text') for p in user['parts'] if p.get('type') == 'text'], [task.read_text()])
+                else:
+                    self.assertTrue(self.client.message_absent(self.session, message))
                 self.assertEqual(len(list(directory.glob('turn-*'))), 1)
 
     def test_dispatch_failure_before_acceptance_is_inspectable_and_never_redispatched(self):
@@ -448,13 +498,14 @@ class NativeServerTests(unittest.TestCase):
         directory = self.root / ('e' * 32)
         directory.mkdir(mode=0o700)
         settings = transport.live_settings(self.settings, allow_commands=True,
-            shell_plugin=(ROOT / 'command_environment.js').as_uri())
+            shell_plugin=(self.root / 'retired-prefix/command_environment.js').as_uri())
         live.atomic(directory / 'settings.json', settings)
         (directory / 'server-auth').write_text('f' * 43)
         (directory / 'server-auth').chmod(0o600)
         live.atomic(directory / 'metadata.json', {'backend': 'native-server', 'run_id': directory.name,
             'worktree': str(self.project), 'model': 'openai/gpt-6-luna', 'reasoning': 'high',
-            'allow_commands': True, 'server_lifecycle': 'new', 'idle_reap_seconds': 0.1})
+            'allow_commands': True, 'server_lifecycle': 'new', 'idle_reap_seconds': 0.1,
+            'settings_sha256': live.settings_digest(settings)})
         context = multiprocessing.get_context('fork')
         def launch_owner():
             # Match ensure_server: clear the previous owner's stop flag before launch.
@@ -507,7 +558,7 @@ class NativeServerTests(unittest.TestCase):
         self.assertEqual(meta['server_lifecycle'], 'stopped')
         self.assertTrue(meta['stop_requested'])
         self.assertTrue((directory / 'observer-fault-injected').exists())
-        self.assertGreater(meta['native_server_lifetime_peak_rss_kib'], 0)
+        self.assertIsNone(meta['native_server_lifetime_peak_rss_kib'])
         self.assertEqual(live.status(directory)['status'], 'complete')  # Late attach without resident server.
         self.assertEqual(len(self.provider.requests), 2)  # One tool call + one final response, no duplicate dispatch.
         api_session = meta['session_id']
@@ -526,6 +577,8 @@ class NativeServerTests(unittest.TestCase):
         self.assertEqual(sum(p.get('text') == 'Run only the fixture Git/Python checks' for p in first['parts']), 1)
         tools = [p for m in messages for p in m['parts'] if p.get('type') == 'tool']
         self.assertTrue(any(p.get('state', {}).get('status') == 'completed' and '42' in p.get('state', {}).get('output', '') for p in tools))
+        self.assertEqual(json.loads((directory / 'settings.json').read_text()), settings)
+        self.assertEqual(live.read(directory)['settings_sha256'], live.settings_digest(settings))
         api.abort(api_session)
         restarted.terminate()
         restarted.join(8)
@@ -614,6 +667,154 @@ class DispatchOutcomeTests(unittest.TestCase):
                 self.assertEqual(result['status'], 'incomplete')
                 self.assertEqual(result['incomplete_reason'], 'dispatched_without_execution')
                 dispatch.assert_not_called()
+
+
+class CancellationStatusTests(unittest.TestCase):
+    @staticmethod
+    def unfinished_history(_session, request):
+        return [{'info': {'id': request, 'role': 'user'}, 'parts': []},
+                {'info': {'id': request + '-assistant', 'role': 'assistant', 'parentID': request}, 'parts': []}]
+
+    def child(self, status):
+        child = mock.MagicMock()
+        child.__enter__.return_value = child
+        child.poll.return_value = 0
+        child.returncode = 0
+        child.communicate.return_value = (json.dumps({'result': status}).encode(), None)
+        return child
+
+    def test_busy_status_restarts_idle_stability_for_the_polled_session(self):
+        api = transport.NativeClient('http://127.0.0.1:1', 'fixture-only', '/fixture')
+        observer = transport.NativeClient('http://127.0.0.1:1', 'fixture-only', '/fixture')
+        clock = mock.Mock(return_value=100)
+
+        with (mock.patch.object(transport.NativeClient, 'messages_since', side_effect=self.unfinished_history),
+              mock.patch.object(transport.NativeClient, 'questions', return_value=[]),
+              mock.patch.object(transport.NativeClient, 'request', return_value={}),
+              mock.patch.object(transport, 'boot_id', return_value='fixture-boot'),
+              mock.patch.object(transport.time, 'monotonic', clock),
+              mock.patch.object(transport.subprocess, 'Popen', side_effect=[self.child('idle'), self.child('busy')])):
+            old = api.snapshot('session', 'request')
+            api.snapshot('session', 'another')
+            api.snapshot('other-session', 'request')
+            unseen = observer.snapshot('session', 'unseen')
+
+            clock.return_value = 112
+            self.assertEqual(api.cancellation_status('session', deadline=113), 'idle')
+            self.assertEqual(api.snapshot('session', 'request')['status'], 'incomplete')
+
+            clock.return_value = 113
+            self.assertEqual(api.cancellation_status('session', deadline=114), 'busy')
+            clock.return_value = 114
+            api.restore_idle_evidence('session', 'request', old)
+            api.restore_idle_evidence('session', 'unseen', unseen)
+            for request in ('request', 'another', 'unseen'):
+                with self.subTest(request=request):
+                    result = api.snapshot('session', request)
+                    self.assertEqual(result['status'], 'queued')
+                    self.assertEqual(result['idle_unfinished_evidence']['since'], 114)
+            self.assertEqual(api.snapshot('other-session', 'request')['status'], 'incomplete')
+
+            newer = observer.snapshot('session', 'newer')
+            clock.return_value = 125
+            api.restore_idle_evidence('session', 'newer', newer)
+            self.assertEqual(api.snapshot('session', 'newer')['status'], 'incomplete')
+            self.assertEqual(api.snapshot('session', 'request')['status'], 'incomplete')
+
+    def test_failed_status_restarts_idle_stability_for_the_polled_session(self):
+        for failure, error, message in (
+                ('child exit', ConnectionError, 'Native cancellation observation was unavailable'),
+                ('child timeout', TimeoutError, 'Native cancellation observation deadline expired'),
+                ('late idle result', TimeoutError, 'Native cancellation observation deadline expired')):
+            with self.subTest(failure=failure):
+                api = transport.NativeClient('http://127.0.0.1:1', 'fixture-only', '/fixture')
+                observer = transport.NativeClient('http://127.0.0.1:1', 'fixture-only', '/fixture')
+                child = self.child('idle')
+                clock = mock.Mock(return_value=100)
+
+                def late_result(*_args, **_kwargs):
+                    clock.return_value = 114
+                    return child.communicate.return_value
+
+                if failure == 'child exit':
+                    child.returncode = 1
+                elif failure == 'child timeout':
+                    child.poll.return_value = None
+                    child.communicate.side_effect = subprocess.TimeoutExpired('fixture', 1)
+                else:
+                    child.communicate.side_effect = late_result
+
+                with (mock.patch.object(transport.NativeClient, 'messages_since', side_effect=self.unfinished_history),
+                      mock.patch.object(transport.NativeClient, 'questions', return_value=[]),
+                      mock.patch.object(transport.NativeClient, 'request', return_value={}),
+                      mock.patch.object(transport, 'boot_id', return_value='fixture-boot'),
+                      mock.patch.object(transport.time, 'monotonic', clock),
+                      mock.patch.object(transport.subprocess, 'Popen', return_value=child)):
+                    old = api.snapshot('session', 'request')
+                    api.snapshot('session', 'another')
+                    api.snapshot('other-session', 'request')
+                    unseen = observer.snapshot('session', 'unseen')
+
+                    clock.return_value = 113
+                    with self.assertRaisesRegex(error, message):
+                        api.cancellation_status('session', deadline=114)
+                    self.assertEqual(child.kill.call_count, int(failure == 'child timeout'))
+
+                    clock.return_value = 115
+                    api.restore_idle_evidence('session', 'request', old)
+                    api.restore_idle_evidence('session', 'unseen', unseen)
+                    for request in ('request', 'another', 'unseen'):
+                        result = api.snapshot('session', request)
+                        self.assertEqual(result['status'], 'queued', request)
+                        self.assertEqual(result['idle_unfinished_evidence']['since'], 115)
+                    self.assertEqual(api.snapshot('other-session', 'request')['status'], 'incomplete')
+
+    def test_unsent_api_rechecks_absence_questions_and_idle_without_history(self):
+        api = transport.NativeClient('http://127.0.0.1:1', 'fixture-only', '/fixture')
+        for second_present, second_questions, second_status, expected in (
+                (False, [], 'idle', ('queued', False, False)),
+                (True, [], 'idle', ('queued', True, None)),
+                (False, [{'id': 'pending', 'sessionID': 'session'}], 'idle', ('needs_input', False, False)),
+                (False, [], 'busy', ('running', False, False))):
+            with self.subTest(second_present=second_present, questions=second_questions, native=second_status):
+                missing = transport.urllib.error.HTTPError('fixture', 404, 'absent', {}, None)
+                responses = [missing, {'id': 'session'}, [], {}, {} if second_present else missing]
+                if not second_present:
+                    responses.append({'id': 'session'})
+                responses += [{'session': {'type': second_status}}, second_questions]
+                with mock.patch.object(api, 'request', side_effect=responses) as request:
+                    result = api._cancellation_unsent_snapshot('session', 'reserved')
+                point_reads = [mock.call('GET', '/session/session/message/reserved')]
+                initial_tail = [mock.call('GET', '/question'), mock.call('GET', '/session/status')]
+                final_tail = list(reversed(initial_tail))
+                session_read = [mock.call('GET', '/session/session')]
+                self.assertEqual(request.call_args_list, point_reads + session_read + initial_tail +
+                                 point_reads + ([] if second_present else session_read) + final_tail)
+                self.assertEqual((result['session_id'], result['request_id']), ('session', 'reserved'))
+                self.assertEqual((result['status'], result['current_user_request_observed'],
+                                  result['execution_observed']), expected)
+                self.assertLessEqual(result['observation_started_at_ns'], result['observed_at_ns'])
+
+    def test_unsent_snapshot_passes_exact_identity_to_bounded_child(self):
+        api = transport.NativeClient('http://127.0.0.1:1', 'fixture-only', '/fixture')
+        child = self.child({'native_status': 'idle', 'status': 'queued'})
+        with (mock.patch.object(transport.time, 'monotonic', side_effect=[100, 100.125, 100.25]),
+              mock.patch.object(transport.subprocess, 'Popen', return_value=child)):
+            self.assertEqual(api.cancellation_unsent_snapshot('session', 'reserved')['status'], 'queued')
+        child.communicate.assert_called_once_with(mock.ANY, timeout=0.875)
+        payload = json.loads(child.communicate.call_args.args[0])
+        self.assertEqual((payload['operation'], payload['session_id'], payload['message_id']),
+                         ('unsent_snapshot', 'session', 'reserved'))
+
+    def test_status_passes_remaining_shutdown_budget_to_child(self):
+        api = transport.NativeClient('http://127.0.0.1:1', 'fixture-only', '/fixture')
+        child = self.child('idle')
+        with (mock.patch.object(transport.time, 'monotonic', side_effect=[100, 100.125, 100.25]),
+              mock.patch.object(transport.subprocess, 'Popen', return_value=child)):
+            self.assertEqual(api.cancellation_status('session', deadline=100.375), 'idle')
+        child.communicate.assert_called_once_with(mock.ANY, timeout=0.25)
+        payload = json.loads(child.communicate.call_args.args[0])
+        self.assertEqual((payload['operation'], payload['session_id']), ('status', 'session'))
 
 
 class EventReconciliationTests(unittest.TestCase):
@@ -777,6 +978,18 @@ class LiveBoundaryTests(unittest.TestCase):
         live.atomic(self.directory / 'metadata.json', {'session_id': 'native-fixture-session',
             'model': 'openai/gpt-6-luna', 'reasoning': 'high', 'worktree': str(self.project)})
 
+    def test_owner_records_config_preparation_failure_before_native_launch(self):
+        live.atomic(self.directory / 'settings.json', {})
+        live.update(self.directory, server_lifecycle='starting')
+        with mock.patch.object(live.batch, 'ROOT', self.root), mock.patch.object(live.os, 'umask'), \
+                mock.patch.object(live.subprocess, 'Popen') as launch:
+            live.run_server(self.directory)
+        launch.assert_not_called()
+        metadata = live.read(self.directory)
+        self.assertEqual(metadata['server_lifecycle'], 'stopped')
+        self.assertEqual(metadata['server_error'], 'ValueError')
+        self.assertEqual(metadata['session_id'], 'native-fixture-session')
+
     def test_send_loses_idle_reaper_race_without_staging_or_dispatch(self):
         def reaper_wins(directory):
             with live.locked(directory / 'control.lock'):
@@ -928,7 +1141,7 @@ class LiveBoundaryTests(unittest.TestCase):
                 live.configure_idle(self.directory, args)
             api.snapshot.assert_not_called()
 
-    def test_retry_start_without_request_reaches_idempotent_send_and_uncertain_guard(self):
+    def test_start_retries_failed_local_preparation_without_replay(self):
         task = self.root / 'initial.txt'
         task.write_text('Fixture initial task')
         key = self.root / 'dummy-key'
@@ -937,21 +1150,39 @@ class LiveBoundaryTests(unittest.TestCase):
         args = argparse.Namespace(task_file=str(task), worktree=str(self.project), model='openai/gpt-6-luna', reasoning='high',
             allow_write=False, allow_commands=False, long_context=False, max_steps=None, max_output_tokens=None,
             context_window=None, model_output_limit=None, timeout=None, worker_id='d' * 32, submission_id='initial')
-        with mock.patch.object(live.batch, 'KEY', key):
-            with mock.patch.object(live, 'send', side_effect=OSError('fixture startup failure')):
-                with self.assertRaises(OSError): live.start(args)
-            with mock.patch.object(live, 'send', return_value={'request_id': 'native-accepted'}) as send:
-                self.assertEqual(live.start(args)['request_id'], 'native-accepted')
-                send.assert_called_once()
-            directory = self.root / args.worker_id
-            live.update(directory, session_id='native-fixture-session')
-            api = mock.Mock()
-            api.stage.side_effect = OSError('fixture lost stage')
-            with mock.patch.object(live, 'ensure_server'), mock.patch.object(live, 'client', return_value=api):
-                with self.assertRaisesRegex(ValueError, 'uncertain'): live.start(args)
-                with self.assertRaisesRegex(ValueError, 'uncertain'): live.start(args)
-                self.assertEqual(api.stage.call_count, 1)
-                api.dispatch.assert_not_called()
+        directory = self.root / args.worker_id
+        session = 'native-fixture-session'
+        api = transport.NativeClient('http://127.0.0.1:1', 'fixture-only', self.project)
+
+        def ensure(worker_directory):
+            live.update(worker_directory, session_id=session, server_lifecycle='running')
+
+        with (mock.patch.object(live.batch, 'KEY', key),
+              mock.patch.object(live, 'ensure_server', side_effect=ensure),
+              mock.patch.object(live, 'client', return_value=api),
+              mock.patch.object(api, 'request', return_value=None) as request):
+            with mock.patch.object(transport.secrets, 'choice', side_effect=OSError('fixture ID reservation failure')):
+                with self.assertRaisesRegex(OSError, 'ID reservation failure'):
+                    live.start(args)
+            request.assert_not_called()
+            metadata = live.read(directory)
+            self.assertEqual(metadata['initial_submission_id'], 'initial')
+            for field in ('current_request_id', 'pending_submission', 'pending_dispatch'):
+                self.assertIsNone(metadata.get(field))
+            self.assertEqual(live.status(directory)['failure_reason'], 'no_accepted_request')
+            self.assertEqual(list(directory.glob('turn-*/receipt.json')), [])
+
+            accepted = live.start(args)
+            args.submission_id = None
+            duplicate = live.start(args)
+            self.assertTrue(duplicate['already_submitted'])
+            self.assertEqual(duplicate['submission_id'], 'initial')
+            self.assertEqual(duplicate['request_id'], accepted['request_id'])
+            request.assert_called_once()
+            method, path, payload = request.call_args.args
+            self.assertEqual((method, path), ('POST', f'/session/{session}/prompt_async'))
+            self.assertEqual(payload['messageID'], accepted['request_id'])
+            self.assertEqual(len(list(directory.glob('turn-*/receipt.json'))), 1)
 
     def test_existing_managed_worker_protected_scope_rejects_before_launch(self):
         live.update(self.directory, worktree=str(self.root))
@@ -992,19 +1223,25 @@ class LiveBoundaryTests(unittest.TestCase):
                 live.reply(self.directory, 'native-fixture-question', [['Proceed']])
             client.assert_not_called()
 
-    def test_uncertain_staging_has_durable_intent_and_never_replays(self):
-        api = mock.Mock()
-        api.stage.side_effect = OSError('fixture lost stage response')
-        with mock.patch.object(live, 'ensure_server'), mock.patch.object(live, 'client', return_value=api):
-            with self.assertRaisesRegex(ValueError, 'uncertain'):
-                live.send(self.directory, 'Fixture exact task', 'stable-submission')
-            pending = list(self.directory.glob('turn-*/receipt.json'))
-            self.assertEqual(len(pending), 1)
-            self.assertEqual(json.loads(pending[0].read_text())['stage_status'], 'pending')
-            with self.assertRaisesRegex(ValueError, 'uncertain'):
-                live.send(self.directory, 'Fixture exact task', 'stable-submission')
-            self.assertEqual(api.stage.call_count, 1)
-            api.dispatch.assert_not_called()
+    def test_legacy_uncertain_staging_is_inspectable_and_never_replayed(self):
+        task = 'Fixture exact task'
+        turn = self.directory / 'turn-legacy-pending'
+        turn.mkdir(mode=0o700)
+        (turn / 'task.txt').write_text(task)
+        receipt = {'submission_id': 'stable-submission', 'task_sha256': hashlib.sha256(task.encode()).hexdigest(),
+                   'stage_status': 'pending', 'session_id': live.read(self.directory)['session_id']}
+        live.atomic(turn / 'receipt.json', receipt)
+        live.update(self.directory, pending_submission=turn.name)
+        with mock.patch.object(live, 'ensure_server') as launch, mock.patch.object(live, 'client') as client:
+            result = live.status(self.directory)
+            self.assertEqual(result['failure_reason'], 'pending_submission')
+            self.assertEqual(result['pending_submission'], turn.name)
+            for submission_id in ('stable-submission', 'new-submission'):
+                with self.assertRaisesRegex(ValueError, '(?i)uncertain'):
+                    live.send(self.directory, task, submission_id)
+            launch.assert_not_called()
+            client.assert_not_called()
+        self.assertEqual(json.loads((turn / 'receipt.json').read_text()), receipt)
 
     def test_start_identity_includes_resolved_worktree_and_permissions(self):
         first, second = self.root / 'first', self.root / 'second'
