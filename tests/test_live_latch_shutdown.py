@@ -448,7 +448,9 @@ class LiveLatchShutdownTests(unittest.TestCase):
             self.assertEqual(meta['pending_timeout_cancellation'], pending)
             self.assertEqual(meta['pending_dispatch'], self.turn.name)
             self.assertEqual(meta['current_result'], interrupted)
+            self.assertEqual(json.loads(receipt.read_text())['dispatch_status'], 'pending')
             self.assertEqual(live.main(['cancel', self.directory.name]), 0)
+            self.assertEqual(json.loads(receipt.read_text())['dispatch_status'], 'confirmed')
 
         client.assert_not_called()
         meta = live.read(self.directory)
@@ -778,11 +780,16 @@ class LiveLatchShutdownTests(unittest.TestCase):
             with self.subTest(started=started, observed=observed):
                 active = {**idle, 'status': 'running', 'native_status': 'busy',
                           'observation_started_at_ns': started, 'observed_at_ns': observed}
-                live.update(self.directory, current_result=active, server_lifecycle='running',
+                live.update(self.directory, current_result=None, server_lifecycle='running',
                             owner_pid=12, owner_start_ticks='100', owner_pgid=12,
                             native_server_pid=13, native_server_start_ticks='101', native_server_pgid=13)
                 api = mock.Mock()
-                api.cancellation_snapshot.return_value = idle
+
+                def during_idle_read(*_):
+                    live.update(self.directory, current_result=active)
+                    return idle
+
+                api.cancellation_snapshot.side_effect = during_idle_read
                 with (mock.patch.object(live, 'client', return_value=api),
                       mock.patch.object(live, 'recorded_process_exited', return_value=True),
                       mock.patch.object(live, 'native_process_exited', return_value=True),

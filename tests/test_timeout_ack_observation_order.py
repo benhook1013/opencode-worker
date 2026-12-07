@@ -1,4 +1,5 @@
 """An interrupted assistant does not prove the native request has stopped."""
+from contextlib import closing
 import json
 from pathlib import Path
 import tempfile
@@ -122,3 +123,74 @@ class TimeoutAckObservationOrder(unittest.TestCase):
         with mock.patch.object(live, 'boot_id', return_value='new-boot'):
             self.assertTrue(live.remember(self.directory, idle))
         self.assertEqual(live.read(self.directory)['request_cancellation'], self.timeout)
+
+    def test_busy_failure_blocks_overlapping_interruption_but_later_idle_failure_stays_failure(self):
+        for native in ('busy', 'retry'):
+            with self.subTest(native=native):
+                active = self.observation('failed', native, 30, 45)
+                idle = self.observation('interrupted', 'idle', 10, 50)
+                live.update(self.directory, current_result=active, pending_timeout_cancellation=self.timeout,
+                            request_cancellation=None)
+                self.assertFalse(live.remember(self.directory, idle))
+                self.assertEqual(live.read(self.directory)['current_result'], active)
+                self.assertEqual(live.read(self.directory)['pending_timeout_cancellation'], self.timeout)
+
+                final_failure = self.observation('failed', 'idle', 51, 60)
+                self.assertTrue(live.remember(self.directory, final_failure))
+                latest = live.read(self.directory)
+                self.assertEqual(latest['current_result'], final_failure)
+                self.assertIsNone(latest['pending_timeout_cancellation'])
+                self.assertIsNone(latest['request_cancellation'])
+
+                live.update(self.directory, current_result=active, pending_timeout_cancellation=self.timeout)
+                settled = self.observation('interrupted', 'idle', 51, 60)
+                self.assertTrue(live.remember(self.directory, settled))
+                self.assertEqual(live.read(self.directory)['request_cancellation'], self.timeout)
+
+    def test_pre_abort_snapshot_activity_invalidates_a_concurrent_stale_idle_receipt(self):
+        idle = self.observation('interrupted', 'idle', 10, 20)
+        active = self.observation('running', 'busy', 30, 40)
+        live.update(self.directory, current_result=None, pending_timeout_cancellation=self.timeout)
+        api = mock.Mock()
+
+        def snapshot(session, request):
+            self.assertEqual((session, request), ('s', 'm'))
+            # The observer retains an exact idle result while the native read is
+            # in flight, before the owner locks and commits the ACK.
+            live.update(self.directory, current_result=idle)
+            return active
+
+        api.cancellation_snapshot.side_effect = snapshot
+        with live.locked(self.directory / 'control.lock'):
+            live.reconcile_timeout_before_manual_abort(self.directory, api, 's', 'm')
+        self.assert_active_pending(active)
+        api.abort.assert_not_called()
+
+        settled = self.observation('interrupted', 'idle', 41, 50)
+        self.assertTrue(live.remember(self.directory, settled))
+        self.assertEqual(live.read(self.directory)['request_cancellation'], self.timeout)
+
+    def test_unwritten_ack_cannot_use_idle_interruption_overlapping_retained_activity(self):
+        active = self.observation('interrupted', 'busy', 30, 45)
+        idle = self.observation('interrupted', 'idle', 10, 50)
+        self.assertTrue(live.remember(self.directory, active))
+        with closing(live.TimeoutReceiptRetry(self.directory)) as retry:
+            retry.evidence = {'session_id': 's', 'request_id': 'm', 'turn': self.turn.name,
+                              'timeout_seconds': 2, 'result': idle}
+            self.assertFalse(live.remember(self.directory, idle, timeout_retry=retry.evidence))
+            unchanged = live.read(self.directory)
+            self.assertEqual(unchanged['current_result'], active)
+            self.assertIsNone(unchanged.get('pending_timeout_cancellation'))
+            self.assertIsNone(unchanged.get('request_cancellation'))
+
+            api = mock.Mock()
+            api.cancellation_snapshot.return_value = idle
+            self.assertFalse(live.retry_deadline_evidence(self.directory, api, 's', unchanged, retry))
+            self.assert_active_pending(active)
+            api.abort.assert_not_called()
+
+            settled = self.observation('interrupted', 'idle', 51, 60)
+            self.assertTrue(live.remember(self.directory, settled))
+            latest = live.read(self.directory)
+            self.assertIsNone(latest['pending_timeout_cancellation'])
+            self.assertEqual(latest['request_cancellation'], self.timeout)
